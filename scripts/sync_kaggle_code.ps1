@@ -35,6 +35,14 @@ try {
     Copy-Item -Path (Join-Path $SrcDir "*") -Destination $DestSrcDir -Recurse -Force -Exclude "__pycache__", "*.pyc", "*.pyo"
     Get-ChildItem -Path $DestSrcDir -Directory -Recurse -Filter "__pycache__" | Remove-Item -Recurse -Force
 
+    # Copy weak_labels_raw.jsonl if present so Kaggle notebooks can read it directly
+    $WeakLabelsSrc = Join-Path (Join-Path $RepoRoot "data") "weak_labels_raw.jsonl"
+    if (Test-Path $WeakLabelsSrc) {
+        $DestDataDir = Join-Path $StagingDir "data"
+        New-Item -ItemType Directory -Path $DestDataDir | Out-Null
+        Copy-Item -Path $WeakLabelsSrc -Destination (Join-Path $DestDataDir "weak_labels_raw.jsonl") -Force
+    }
+
     # Write dataset-metadata.json (UTF-8 without BOM for Kaggle CLI compatibility)
     $Metadata = @{
         title    = "RSNA Knee Code"

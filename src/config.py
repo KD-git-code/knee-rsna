@@ -86,6 +86,7 @@ class CFG:
     TRAIN_SERIES_DIR: Path | None = None
     TEST_SERIES_DIR: Path | None = None
     CACHE_DIR: Path | None = None
+    WEAK_LABELS_JSONL: Path | None = None
 
     # Target labels & canonical MRI series slots
     LABEL_COLS: list[str] = field(default_factory=_default_label_cols)
@@ -95,7 +96,7 @@ class CFG:
     SLOT_NAMES: list[str] = field(default_factory=_default_slot_names)
 
     # Preprocessing defaults
-    K_CACHE: int = 16
+    K_CACHE: int = 12
     K_SLICES: int = 12
     TRIM_FRAC: float = 0.10
     INPUT_SIZE: int = 224
@@ -117,7 +118,16 @@ class CFG:
     WEIGHT_DECAY: float = 0.01
     EPOCHS: int = 15
     BATCH_SIZE: int = 8
+    NUM_WORKERS: int = 2
+    PREFETCH_FACTOR: int = 2
+    PIN_MEMORY: bool = True
     WANDB_PROJECT: str = "rsna-knee-abnormality"
+
+    # Contrastive learning defaults
+    USE_CONTRASTIVE: bool = False
+    CONTRASTIVE_WEIGHT: float = 0.1
+    CONTRASTIVE_QUEUE_SIZE: int = 256
+    TEXT_EMBED_DIM: int = 1024  # e.g. BGE-M3 / Qwen3-Embedding when toggled on
 
     def __post_init__(self) -> None:
         self.ROOT = Path(self.ROOT)
@@ -138,7 +148,21 @@ class CFG:
         if self.TEST_SERIES_DIR is None:
             self.TEST_SERIES_DIR = self.ROOT / "test_series"
         if self.CACHE_DIR is None:
-            self.CACHE_DIR = self.WORKING_DIR / "cache"
+            self.CACHE_DIR = (
+                self.WORKING_DIR / "cache"
+                if self.IS_KAGGLE
+                else Path("D:/rsna_cache")
+            )
+        if self.WEAK_LABELS_JSONL is None:
+            kaggle_weak_labels = Path(
+                "/kaggle/input/rsna-knee-code/data/weak_labels_raw.jsonl"
+            )
+            if self.IS_KAGGLE and kaggle_weak_labels.exists():
+                self.WEAK_LABELS_JSONL = kaggle_weak_labels
+            else:
+                self.WEAK_LABELS_JSONL = (
+                    LOCAL_PROJECT_ROOT / "data" / "weak_labels_raw.jsonl"
+                )
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize configuration to a plain dict for W&B logging."""
