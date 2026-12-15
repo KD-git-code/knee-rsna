@@ -210,16 +210,25 @@ def train_fold(
     if use_cuda:
         torch.backends.cudnn.benchmark = True
 
-    proj_dim = min(256, model.embed_dim)
+    # Unwrap raw model so checkpoints, EMA, and optimizer never contain `module.` prefixes
+    raw_model = model.module if isinstance(model, nn.DataParallel) else model
+    n_gpus = torch.cuda.device_count() if use_cuda else 0
+    if use_cuda and cfg.USE_DATA_PARALLEL and n_gpus > 1:
+        exec_model: nn.Module = nn.DataParallel(raw_model)
+        print(f"[train_fold] Using nn.DataParallel across {n_gpus} GPUs (batch_size={cfg.BATCH_SIZE})")
+    else:
+        exec_model = raw_model
+
+    proj_dim = min(256, raw_model.embed_dim)
     criterion = CompositeLoss(cfg=cfg, pos_weight=pos_weight.to(device), proj_dim=proj_dim).to(device)
-    optimizer = build_optimizer(model, cfg)
+    optimizer = build_optimizer(raw_model, cfg)
 
     steps_per_epoch = math.ceil(len(train_loader) / cfg.GRAD_ACCUM_STEPS)
     total_opt_steps = max(1, steps_per_epoch * cfg.EPOCHS)
     warmup_steps = int(round(total_opt_steps * cfg.WARMUP_FRAC))
     scheduler = build_warmup_cosine_scheduler(optimizer, warmup_steps, total_opt_steps)
     scaler = torch.amp.GradScaler("cuda", enabled=use_cuda)
-    ema = ModelEMA(model, decay=cfg.EMA_DECAY) if cfg.USE_EMA else None
+    ema = ModelEMA(raw_model, decay=cfg.EMA_DECAY) if cfg.USE_EMA else None
 
     ckpt_dir = cfg.WORKING_DIR / f"checkpoints_fold{fold}"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
@@ -233,7 +242,7 @@ def train_fold(
     best_gold_auc = -1.0
 
     if resume_path is not None and Path(resume_path).exists():
-        ckpt = load_checkpoint(Path(resume_path), model, device, ema, optimizer, scheduler, scaler)
+        ckpt = load_checkpoint(Path(resume_path), raw_model, device, ema, optimizer, scheduler, scaler)
         start_epoch = int(ckpt["epoch"]) + 1
         global_step = int(ckpt["global_step"])
         best_weak_auc = float(ckpt.get("best_weak_auc", -1.0))
@@ -247,15 +256,15 @@ def train_fold(
             project=cfg.WANDB_PROJECT,
             name=run_name or f"v2-{cfg.BACKBONE_NAME.split('_')[1]}-k{cfg.K_SLICES}-fold{fold}",
             group=run_group or f"v2-k{cfg.K_SLICES}",
-            config={**cfg.to_dict(), "fold": fold, "effective_batch_size": cfg.BATCH_SIZE * cfg.GRAD_ACCUM_STEPS},
+            config={**cfg.to_dict(), "fold": fold, "n_gpus": n_gpus, "effective_batch_size": cfg.BATCH_SIZE * cfg.GRAD_ACCUM_STEPS},
             reinit=True,
         )
 
     history: list[dict[str, Any]] = []
-    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    trainable_params = [p for p in raw_model.parameters() if p.requires_grad]
 
     for epoch in range(start_epoch, cfg.EPOCHS):
-        model.train()
+        exec_model.train()
         optimizer.zero_grad(set_to_none=True)
 
         epoch_losses: list[float] = []
@@ -285,10 +294,10 @@ def train_fold(
                 batch_gpu["has_text"] = batch["has_text"].to(device, non_blocking=True)
 
             with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_cuda):
-                outputs = model(images, slot_mask, slot_dropout_p=cfg.SLOT_DROPOUT_P)
+                outputs = exec_model(images, slot_mask, slot_dropout_p=cfg.SLOT_DROPOUT_P)
                 text_proj = (
-                    model.text_proj(batch_gpu["text_embed"])
-                    if (cfg.USE_CONTRASTIVE and model.text_proj is not None and "text_embed" in batch_gpu)
+                    raw_model.text_proj(batch_gpu["text_embed"])
+                    if (cfg.USE_CONTRASTIVE and raw_model.text_proj is not None and "text_embed" in batch_gpu)
                     else None
                 )
                 loss, parts, per_label = criterion(outputs, batch_gpu, text_proj=text_proj)
@@ -305,12 +314,12 @@ def train_fold(
                 optimizer.zero_grad(set_to_none=True)
                 scheduler.step()
                 if ema is not None:
-                    ema.update(model)
+                    ema.update(raw_model)
                 global_step += 1
 
                 if cfg.CKPT_EVERY_STEPS > 0 and global_step % cfg.CKPT_EVERY_STEPS == 0:
                     save_checkpoint(
-                        last_ckpt_path, model, ema, optimizer, scheduler, scaler,
+                        last_ckpt_path, raw_model, ema, optimizer, scheduler, scaler,
                         epoch, global_step, best_weak_auc, best_gold_auc, cfg,
                     )
 
@@ -338,10 +347,10 @@ def train_fold(
             t_iter_start = time.perf_counter()
 
         # Dual evaluation using EMA weights when enabled
-        eval_ctx = ema.apply_to(model) if ema is not None else contextlib.nullcontext(model)
+        eval_ctx = ema.apply_to(raw_model) if ema is not None else contextlib.nullcontext(raw_model)
         with eval_ctx:
-            gold_res = evaluate_loader(model, gold_val_loader, device, cfg)
-            weak_res = evaluate_loader(model, weak_val_loader, device, cfg)
+            gold_res = evaluate_loader(exec_model, gold_val_loader, device, cfg)
+            weak_res = evaluate_loader(exec_model, weak_val_loader, device, cfg)
 
         epoch_wall_min = (data_time_total + gpu_time_total) / 60.0
         io_pct = 100.0 * data_time_total / max(data_time_total + gpu_time_total, 1e-6)
@@ -380,14 +389,14 @@ def train_fold(
 
         # Save full resumable last checkpoint every epoch
         save_checkpoint(
-            last_ckpt_path, model, ema, optimizer, scheduler, scaler,
+            last_ckpt_path, raw_model, ema, optimizer, scheduler, scaler,
             epoch, global_step, best_weak_auc, best_gold_auc, cfg,
         )
 
         if weak_res["macro_auc"] > best_weak_auc:
             best_weak_auc = weak_res["macro_auc"]
             save_checkpoint(
-                best_weak_path, model, ema, optimizer, scheduler, scaler,
+                best_weak_path, raw_model, ema, optimizer, scheduler, scaler,
                 epoch, global_step, best_weak_auc, best_gold_auc, cfg,
             )
             print(f"  -> new best weak_val AUC ({best_weak_auc:.4f}) saved to {best_weak_path.name}")
@@ -395,7 +404,7 @@ def train_fold(
         if gold_res["macro_auc"] > best_gold_auc:
             best_gold_auc = gold_res["macro_auc"]
             save_checkpoint(
-                best_gold_path, model, ema, optimizer, scheduler, scaler,
+                best_gold_path, raw_model, ema, optimizer, scheduler, scaler,
                 epoch, global_step, best_weak_auc, best_gold_auc, cfg,
             )
             print(f"  -> new best gold_val AUC ({best_gold_auc:.4f}) saved to {best_gold_path.name}")

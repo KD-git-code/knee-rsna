@@ -305,7 +305,7 @@ def build_model(
     assert len(wrapped_names) > 0, f"inject_lora wrapped 0 layers on {cfg.BACKBONE_NAME}"
 
     if hasattr(backbone, "set_grad_checkpointing"):
-        backbone.set_grad_checkpointing(enable=True)
+        backbone.set_grad_checkpointing(enable=cfg.GRAD_CHECKPOINTING)
 
     model = KneeMRIModelV2(backbone=backbone, embed_dim=embed_dim, cfg=cfg).to(device)
 

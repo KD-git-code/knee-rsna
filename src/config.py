@@ -120,8 +120,10 @@ class CFG:
     HEAD_LR: float = 1e-3
     WEIGHT_DECAY: float = 0.01
     EPOCHS: int = 15
-    BATCH_SIZE: int = 4  # micro-batch per step
-    GRAD_ACCUM_STEPS: int = 2  # effective batch = 8
+    BATCH_SIZE: int = 8  # micro-batch across all visible GPUs (4/GPU on 2xT4)
+    GRAD_ACCUM_STEPS: int = 1  # effective batch = 8 (bump to 2 if using 1xT4 with BATCH_SIZE=4)
+    GRAD_CHECKPOINTING: bool = False  # False for ViT-S (~30% faster); set True for ViT-B
+    USE_DATA_PARALLEL: bool = True  # auto-uses nn.DataParallel when >1 CUDA GPU is visible
     WARMUP_FRAC: float = 0.10
     GRAD_CLIP_NORM: float = 1.0
     USE_EMA: bool = True
@@ -178,7 +180,7 @@ class CFG:
                 else Path("D:/rsna_cache")
             )
         if self.PRECOMPUTED_CACHE_DIR is None:
-            kaggle_precomputed_cache = Path("/kaggle/input/rsna-knee-cache-v2")
+            kaggle_precomputed_cache = Path("/kaggle/input/datasets/krishnealdutta/rsna-knee-cache-v2")
             if self.IS_KAGGLE and kaggle_precomputed_cache.exists():
                 nested_cache = kaggle_precomputed_cache / "cache"
                 self.PRECOMPUTED_CACHE_DIR = (
