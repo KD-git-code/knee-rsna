@@ -237,7 +237,7 @@ class KneeMRIModelV2(nn.Module):
         # 2. Through-plane BiGRU context per slot (with residual + slice positional embedding)
         x = slice_feats + self.slice_pos_embed[:, :, :K, :]
         x_flat = x.reshape(B * S, K, self.embed_dim)
-        # BiGRU runs cleanly in fp32/fp16; keep residual connection for stable gradient flow
+        self.slice_gru.flatten_parameters()
         gru_out, _ = self.slice_gru(x_flat)
         x = self.gru_norm(x + self.gru_drop(gru_out.reshape(B, S, K, self.embed_dim)))
 
