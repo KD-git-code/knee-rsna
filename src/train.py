@@ -1,0 +1,424 @@
+"""Optimized v2 Training Loop: AMP, Grad Accumulation, EMA, Full Checkpointing, and W&B.
+
+Speed & reliability features:
+1. Trainable-only `ModelEMA` (tracks only ~3-4% trainable params -> negligible VRAM).
+2. AMP (`fp16`) + `GradScaler` + gradient accumulation + gradient clipping.
+3. Differential AdamW learning rates (`LORA_LR` vs `HEAD_LR`) with no weight decay on
+   biases, LayerNorm, or positional/slot/query embeddings.
+4. Full-state checkpointing (`model`, `ema`, `optimizer`, `scheduler`, `scaler`, `epoch`,
+   `global_step`, `best_weak_auc`, `best_gold_auc`, `config`) + seamless resume.
+5. Per-epoch I/O vs GPU timing profiler to verify the v1 37 min/epoch bottleneck is gone.
+6. Dual validation (`gold_val` + 400-study `weak_val`) + W&B logging & artifact upload.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import math
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn as nn
+from torch.utils.data import DataLoader
+from tqdm.auto import tqdm
+
+from src.config import CFG
+from src.eval import evaluate_loader
+from src.losses import CompositeLoss
+
+
+# ---------------------------------------------------------------------------
+# 1. Lightweight Trainable-Only EMA
+# ---------------------------------------------------------------------------
+
+class ModelEMA:
+    """Exponential Moving Average over trainable parameters only (VRAM-friendly)."""
+
+    def __init__(self, model: nn.Module, decay: float = 0.995) -> None:
+        self.decay = decay
+        self.shadow: dict[str, torch.Tensor] = {
+            name: p.detach().float().clone()
+            for name, p in model.named_parameters()
+            if p.requires_grad
+        }
+
+    @torch.no_grad()
+    def update(self, model: nn.Module) -> None:
+        d = self.decay
+        for name, p in model.named_parameters():
+            if p.requires_grad and name in self.shadow:
+                self.shadow[name].mul_(d).add_(p.detach().float(), alpha=1.0 - d)
+
+    @contextlib.contextmanager
+    def apply_to(self, model: nn.Module):
+        """Temporarily swap EMA weights into `model` for evaluation, then restore."""
+        backup: dict[str, torch.Tensor] = {}
+        with torch.no_grad():
+            for name, p in model.named_parameters():
+                if name in self.shadow:
+                    backup[name] = p.detach().clone()
+                    p.data.copy_(self.shadow[name].to(dtype=p.dtype, device=p.device))
+        try:
+            yield model
+        finally:
+            with torch.no_grad():
+                for name, p in model.named_parameters():
+                    if name in backup:
+                        p.data.copy_(backup[name])
+
+    def state_dict(self) -> dict[str, Any]:
+        return {"decay": self.decay, "shadow": {k: v.cpu() for k, v in self.shadow.items()}}
+
+    def load_state_dict(self, state: dict[str, Any], device: torch.device | str) -> None:
+        self.decay = float(state.get("decay", self.decay))
+        for k, v in state.get("shadow", {}).items():
+            if k in self.shadow:
+                self.shadow[k] = v.to(device=device, dtype=torch.float32)
+
+
+# ---------------------------------------------------------------------------
+# 2. Optimizer & Warmup-Cosine Scheduler
+# ---------------------------------------------------------------------------
+
+def build_optimizer(model: nn.Module, cfg: CFG) -> torch.optim.AdamW:
+    """Differential-LR AdamW (LoRA vs head) with zero weight decay on norms/biases/embeddings."""
+    no_decay_keys = ("bias", "norm", "embed", "queries")
+
+    groups: dict[tuple[str, bool], list[nn.Parameter]] = {
+        ("lora", True): [],
+        ("lora", False): [],
+        ("head", True): [],
+        ("head", False): [],
+    }
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        is_lora = "lora" in name
+        use_decay = (p.ndim >= 2) and (not any(k in name.lower() for k in no_decay_keys))
+        groups[("lora" if is_lora else "head", use_decay)].append(p)
+
+    param_groups = [
+        {"params": groups[("lora", True)], "lr": cfg.LORA_LR, "weight_decay": cfg.WEIGHT_DECAY, "name": "lora_decay"},
+        {"params": groups[("lora", False)], "lr": cfg.LORA_LR, "weight_decay": 0.0, "name": "lora_nodecay"},
+        {"params": groups[("head", True)], "lr": cfg.HEAD_LR, "weight_decay": cfg.WEIGHT_DECAY, "name": "head_decay"},
+        {"params": groups[("head", False)], "lr": cfg.HEAD_LR, "weight_decay": 0.0, "name": "head_nodecay"},
+    ]
+    param_groups = [g for g in param_groups if len(g["params"]) > 0]
+    return torch.optim.AdamW(param_groups)
+
+
+def build_warmup_cosine_scheduler(
+    optimizer: torch.optim.Optimizer,
+    warmup_steps: int,
+    total_steps: int,
+    min_lr_ratio: float = 0.01,
+) -> torch.optim.lr_scheduler.LambdaLR:
+    """Linear warmup followed by cosine decay down to `min_lr_ratio`."""
+    def lr_lambda(step: int) -> float:
+        if step < warmup_steps:
+            return float(step + 1) / float(max(1, warmup_steps))
+        progress = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+        progress = min(max(progress, 0.0), 1.0)
+        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return min_lr_ratio + (1.0 - min_lr_ratio) * cosine
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+
+
+# ---------------------------------------------------------------------------
+# 3. Full-State Checkpointing (Model + EMA + Optimizer + Scheduler + Scaler)
+# ---------------------------------------------------------------------------
+
+def save_checkpoint(
+    path: Path,
+    model: nn.Module,
+    ema: ModelEMA | None,
+    optimizer: torch.optim.Optimizer,
+    scheduler: torch.optim.lr_scheduler.LRScheduler,
+    scaler: torch.amp.GradScaler,
+    epoch: int,
+    global_step: int,
+    best_weak_auc: float,
+    best_gold_auc: float,
+    cfg: CFG,
+) -> None:
+    """Atomically save full training state so interrupted Kaggle runs can resume cleanly."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(".tmp.pt")
+    payload = {
+        "model_state_dict": model.state_dict(),
+        "ema_state_dict": ema.state_dict() if ema is not None else None,
+        "optimizer_state_dict": optimizer.state_dict(),
+        "scheduler_state_dict": scheduler.state_dict(),
+        "scaler_state_dict": scaler.state_dict(),
+        "epoch": epoch,
+        "global_step": global_step,
+        "best_weak_auc": best_weak_auc,
+        "best_gold_auc": best_gold_auc,
+        "config": cfg.to_dict(),
+    }
+    torch.save(payload, tmp_path)
+    tmp_path.replace(path)
+
+
+def load_checkpoint(
+    path: Path,
+    model: nn.Module,
+    device: torch.device | str,
+    ema: ModelEMA | None = None,
+    optimizer: torch.optim.Optimizer | None = None,
+    scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
+    scaler: torch.amp.GradScaler | None = None,
+) -> dict[str, Any]:
+    """Load full training checkpoint (uses `weights_only=False` for torch >= 2.6 compatibility)."""
+    ckpt = torch.load(path, map_location=device, weights_only=False)
+    model.load_state_dict(ckpt["model_state_dict"])
+    if ema is not None and ckpt.get("ema_state_dict") is not None:
+        ema.load_state_dict(ckpt["ema_state_dict"], device=device)
+    if optimizer is not None and "optimizer_state_dict" in ckpt:
+        optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+    if scheduler is not None and "scheduler_state_dict" in ckpt:
+        scheduler.load_state_dict(ckpt["scheduler_state_dict"])
+    if scaler is not None and "scaler_state_dict" in ckpt:
+        scaler.load_state_dict(ckpt["scaler_state_dict"])
+    return ckpt
+
+
+# ---------------------------------------------------------------------------
+# 4. Main Fold Trainer
+# ---------------------------------------------------------------------------
+
+def train_fold(
+    model: nn.Module,
+    train_loader: DataLoader,
+    gold_val_loader: DataLoader,
+    weak_val_loader: DataLoader,
+    pos_weight: torch.Tensor,
+    cfg: CFG,
+    device: torch.device | str,
+    fold: int = 0,
+    run_name: str | None = None,
+    run_group: str | None = None,
+    resume_path: Path | None = None,
+    use_wandb: bool = True,
+) -> dict[str, Any]:
+    """Train one fold with AMP, grad accumulation, EMA, dual eval, and W&B artifacting."""
+    use_cuda = torch.cuda.is_available() and str(device).startswith("cuda")
+    if use_cuda:
+        torch.backends.cudnn.benchmark = True
+
+    proj_dim = min(256, model.embed_dim)
+    criterion = CompositeLoss(cfg=cfg, pos_weight=pos_weight.to(device), proj_dim=proj_dim).to(device)
+    optimizer = build_optimizer(model, cfg)
+
+    steps_per_epoch = math.ceil(len(train_loader) / cfg.GRAD_ACCUM_STEPS)
+    total_opt_steps = max(1, steps_per_epoch * cfg.EPOCHS)
+    warmup_steps = int(round(total_opt_steps * cfg.WARMUP_FRAC))
+    scheduler = build_warmup_cosine_scheduler(optimizer, warmup_steps, total_opt_steps)
+    scaler = torch.amp.GradScaler("cuda", enabled=use_cuda)
+    ema = ModelEMA(model, decay=cfg.EMA_DECAY) if cfg.USE_EMA else None
+
+    ckpt_dir = cfg.WORKING_DIR / f"checkpoints_fold{fold}"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    last_ckpt_path = ckpt_dir / "last_ckpt.pt"
+    best_weak_path = ckpt_dir / "best_weak_model.pt"
+    best_gold_path = ckpt_dir / "best_gold_model.pt"
+
+    start_epoch = 0
+    global_step = 0
+    best_weak_auc = -1.0
+    best_gold_auc = -1.0
+
+    if resume_path is not None and Path(resume_path).exists():
+        ckpt = load_checkpoint(Path(resume_path), model, device, ema, optimizer, scheduler, scaler)
+        start_epoch = int(ckpt["epoch"]) + 1
+        global_step = int(ckpt["global_step"])
+        best_weak_auc = float(ckpt.get("best_weak_auc", -1.0))
+        best_gold_auc = float(ckpt.get("best_gold_auc", -1.0))
+        print(f"[resume] Resumed from {resume_path} at epoch {start_epoch} (step {global_step})")
+
+    wb_run = None
+    if use_wandb:
+        import wandb
+        wb_run = wandb.init(
+            project=cfg.WANDB_PROJECT,
+            name=run_name or f"v2-{cfg.BACKBONE_NAME.split('_')[1]}-k{cfg.K_SLICES}-fold{fold}",
+            group=run_group or f"v2-k{cfg.K_SLICES}",
+            config={**cfg.to_dict(), "fold": fold, "effective_batch_size": cfg.BATCH_SIZE * cfg.GRAD_ACCUM_STEPS},
+            reinit=True,
+        )
+
+    history: list[dict[str, Any]] = []
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
+
+    for epoch in range(start_epoch, cfg.EPOCHS):
+        model.train()
+        optimizer.zero_grad(set_to_none=True)
+
+        epoch_losses: list[float] = []
+        epoch_bce: list[float] = []
+        epoch_aux: list[float] = []
+        epoch_contra: list[float] = []
+        epoch_per_label: list[np.ndarray] = []
+
+        data_time_total = 0.0
+        gpu_time_total = 0.0
+        t_iter_start = time.perf_counter()
+
+        pbar = tqdm(train_loader, desc=f"Fold {fold} | Epoch {epoch + 1}/{cfg.EPOCHS}")
+        for batch_idx, batch in enumerate(pbar):
+            data_time_total += time.perf_counter() - t_iter_start
+            t_gpu_start = time.perf_counter()
+
+            images = batch["images"].to(device, non_blocking=True)
+            slot_mask = batch["slot_mask"].to(device, non_blocking=True)
+            batch_gpu = {
+                "targets": batch["targets"].to(device, non_blocking=True),
+                "label_mask": batch["label_mask"].to(device, non_blocking=True),
+                "label_weight": batch["label_weight"].to(device, non_blocking=True),
+            }
+            if cfg.USE_CONTRASTIVE and "text_embed" in batch:
+                batch_gpu["text_embed"] = batch["text_embed"].to(device, non_blocking=True)
+                batch_gpu["has_text"] = batch["has_text"].to(device, non_blocking=True)
+
+            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_cuda):
+                outputs = model(images, slot_mask, slot_dropout_p=cfg.SLOT_DROPOUT_P)
+                text_proj = (
+                    model.text_proj(batch_gpu["text_embed"])
+                    if (cfg.USE_CONTRASTIVE and model.text_proj is not None and "text_embed" in batch_gpu)
+                    else None
+                )
+                loss, parts, per_label = criterion(outputs, batch_gpu, text_proj=text_proj)
+                scaled_loss = loss / cfg.GRAD_ACCUM_STEPS
+
+            scaler.scale(scaled_loss).backward()
+
+            is_step_boundary = ((batch_idx + 1) % cfg.GRAD_ACCUM_STEPS == 0) or ((batch_idx + 1) == len(train_loader))
+            if is_step_boundary:
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(trainable_params, cfg.GRAD_CLIP_NORM)
+                scaler.step(optimizer)
+                scaler.update()
+                optimizer.zero_grad(set_to_none=True)
+                scheduler.step()
+                if ema is not None:
+                    ema.update(model)
+                global_step += 1
+
+                if cfg.CKPT_EVERY_STEPS > 0 and global_step % cfg.CKPT_EVERY_STEPS == 0:
+                    save_checkpoint(
+                        last_ckpt_path, model, ema, optimizer, scheduler, scaler,
+                        epoch, global_step, best_weak_auc, best_gold_auc, cfg,
+                    )
+
+            gpu_time_total += time.perf_counter() - t_gpu_start
+            epoch_losses.append(parts["total"])
+            epoch_bce.append(parts["bce"])
+            epoch_aux.append(parts["aux"])
+            epoch_contra.append(parts["contrastive"])
+            epoch_per_label.append(per_label.cpu().numpy())
+
+            if is_step_boundary and wb_run is not None:
+                wb_run.log(
+                    {
+                        "train/step_loss": parts["total"],
+                        "train/bce": parts["bce"],
+                        "train/aux": parts["aux"],
+                        "train/contrastive": parts["contrastive"],
+                        "train/lr_lora": optimizer.param_groups[0]["lr"],
+                        "train/lr_head": optimizer.param_groups[-1]["lr"],
+                        "step": global_step,
+                    }
+                )
+
+            pbar.set_postfix(loss=f"{parts['total']:.3f}", bce=f"{parts['bce']:.3f}")
+            t_iter_start = time.perf_counter()
+
+        # Dual evaluation using EMA weights when enabled
+        eval_ctx = ema.apply_to(model) if ema is not None else contextlib.nullcontext(model)
+        with eval_ctx:
+            gold_res = evaluate_loader(model, gold_val_loader, device, cfg)
+            weak_res = evaluate_loader(model, weak_val_loader, device, cfg)
+
+        epoch_wall_min = (data_time_total + gpu_time_total) / 60.0
+        io_pct = 100.0 * data_time_total / max(data_time_total + gpu_time_total, 1e-6)
+        mean_per_lbl = np.nanmean(np.stack(epoch_per_label, axis=0), axis=0)
+
+        row = {
+            "epoch": epoch + 1,
+            "train/epoch_loss": float(np.mean(epoch_losses)),
+            "train/epoch_bce": float(np.mean(epoch_bce)),
+            "train/epoch_aux": float(np.mean(epoch_aux)),
+            "val_gold/macro_auc": gold_res["macro_auc"],
+            "val_gold/mean_brier": gold_res["mean_brier"],
+            "val_weak/macro_auc": weak_res["macro_auc"],
+            "val_weak/mean_brier": weak_res["mean_brier"],
+            "perf/epoch_min": epoch_wall_min,
+            "perf/data_io_pct": io_pct,
+        }
+        for lbl, v in zip(cfg.LABEL_COLS, mean_per_lbl):
+            row[f"train/loss_{lbl}"] = float(v)
+        for lbl, v in gold_res["per_label_auc"].items():
+            row[f"val_gold/auc_{lbl}"] = v
+        for lbl, v in weak_res["per_label_auc"].items():
+            row[f"val_weak/auc_{lbl}"] = v
+
+        history.append(row)
+        if wb_run is not None:
+            wb_run.log(row)
+
+        print(
+            f"Epoch {epoch + 1:02d}/{cfg.EPOCHS} | "
+            f"loss={row['train/epoch_loss']:.4f} | "
+            f"weak_val_AUC={weak_res['macro_auc']:.4f} | "
+            f"gold_val_AUC={gold_res['macro_auc']:.4f} | "
+            f"time={epoch_wall_min:.1f}m (IO {io_pct:.0f}%)"
+        )
+
+        # Save full resumable last checkpoint every epoch
+        save_checkpoint(
+            last_ckpt_path, model, ema, optimizer, scheduler, scaler,
+            epoch, global_step, best_weak_auc, best_gold_auc, cfg,
+        )
+
+        if weak_res["macro_auc"] > best_weak_auc:
+            best_weak_auc = weak_res["macro_auc"]
+            save_checkpoint(
+                best_weak_path, model, ema, optimizer, scheduler, scaler,
+                epoch, global_step, best_weak_auc, best_gold_auc, cfg,
+            )
+            print(f"  -> new best weak_val AUC ({best_weak_auc:.4f}) saved to {best_weak_path.name}")
+
+        if gold_res["macro_auc"] > best_gold_auc:
+            best_gold_auc = gold_res["macro_auc"]
+            save_checkpoint(
+                best_gold_path, model, ema, optimizer, scheduler, scaler,
+                epoch, global_step, best_weak_auc, best_gold_auc, cfg,
+            )
+            print(f"  -> new best gold_val AUC ({best_gold_auc:.4f}) saved to {best_gold_path.name}")
+
+    # Upload best checkpoints as a W&B Artifact so nothing depends on Kaggle session lifetime
+    if wb_run is not None:
+        import wandb
+        art = wandb.Artifact(
+            name=f"rsna-v2-fold{fold}-ckpts",
+            type="model",
+            metadata={"best_weak_auc": best_weak_auc, "best_gold_auc": best_gold_auc, "fold": fold},
+        )
+        for p in (best_weak_path, best_gold_path):
+            if p.exists():
+                art.add_file(str(p))
+        wb_run.log_artifact(art)
+        wb_run.finish()
+
+    return {
+        "best_weak_auc": best_weak_auc,
+        "best_gold_auc": best_gold_auc,
+        "best_weak_path": best_weak_path,
+        "best_gold_path": best_gold_path,
+        "last_ckpt_path": last_ckpt_path,
+        "history": history,
+    }

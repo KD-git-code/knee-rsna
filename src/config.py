@@ -86,6 +86,7 @@ class CFG:
     TRAIN_SERIES_DIR: Path | None = None
     TEST_SERIES_DIR: Path | None = None
     CACHE_DIR: Path | None = None
+    PRECOMPUTED_CACHE_DIR: Path | None = None
     WEAK_LABELS_JSONL: Path | None = None
 
     # Target labels & canonical MRI series slots
@@ -106,10 +107,12 @@ class CFG:
 
     # Training defaults
     SEED: int = 42
-    WEAK_LABEL_BASE_WEIGHT: float = 0.3
+    WEAK_LABEL_BASE_WEIGHT: float = 0.25
+    WEAK_POS_SMOOTH: float = 0.90
+    WEAK_NEG_SMOOTH: float = 0.02
     N_GOLD_FOLDS: int = 5
     WEAK_VAL_SIZE: int = 400
-    BACKBONE_NAME: str = "vit_base_patch16_dinov3.lvd1689m"
+    BACKBONE_NAME: str = "vit_small_patch16_dinov3.lvd1689m"  # 1-line swap: vit_base_patch16_dinov3.lvd1689m / convnext_small for ensembling
     LORA_R: int = 16
     LORA_ALPHA: int = 32
     LORA_DROPOUT: float = 0.1
@@ -117,11 +120,32 @@ class CFG:
     HEAD_LR: float = 1e-3
     WEIGHT_DECAY: float = 0.01
     EPOCHS: int = 15
-    BATCH_SIZE: int = 8
+    BATCH_SIZE: int = 4  # micro-batch per step
+    GRAD_ACCUM_STEPS: int = 2  # effective batch = 8
+    WARMUP_FRAC: float = 0.10
+    GRAD_CLIP_NORM: float = 1.0
+    USE_EMA: bool = True
+    EMA_DECAY: float = 0.995
+    SLOT_DROPOUT_P: float = 0.15
+    AUX_WEIGHT: float = 0.15
+    NUM_ATTN_HEADS: int = 8
+    HEAD_DROPOUT: float = 0.2
+    BIGRU_DROPOUT: float = 0.1
     NUM_WORKERS: int = 2
     PREFETCH_FACTOR: int = 2
     PIN_MEMORY: bool = True
+    PERSISTENT_WORKERS: bool = True
+    CKPT_EVERY_STEPS: int = 300
     WANDB_PROJECT: str = "rsna-knee-abnormality"
+
+    # Study-consistent augmentation defaults
+    AUG_HFLIP_P: float = 0.5
+    AUG_AFFINE_P: float = 0.7
+    AUG_ROT_DEG: float = 10.0
+    AUG_SHIFT_FRAC: float = 0.05
+    AUG_SCALE_RANGE: tuple[float, float] = (0.9, 1.1)
+    AUG_JITTER_P: float = 0.5
+    AUG_BRIGHTNESS_CONTRAST: float = 0.10
 
     # Contrastive learning defaults
     USE_CONTRASTIVE: bool = False
@@ -153,6 +177,17 @@ class CFG:
                 if self.IS_KAGGLE
                 else Path("D:/rsna_cache")
             )
+        if self.PRECOMPUTED_CACHE_DIR is None:
+            kaggle_precomputed_cache = Path("/kaggle/input/rsna-knee-cache-v2")
+            if self.IS_KAGGLE and kaggle_precomputed_cache.exists():
+                nested_cache = kaggle_precomputed_cache / "cache"
+                self.PRECOMPUTED_CACHE_DIR = (
+                    nested_cache
+                    if nested_cache.is_dir()
+                    else kaggle_precomputed_cache
+                )
+            else:
+                self.PRECOMPUTED_CACHE_DIR = self.CACHE_DIR
         if self.WEAK_LABELS_JSONL is None:
             kaggle_weak_labels = Path(
                 "/kaggle/input/rsna-knee-code/data/weak_labels_raw.jsonl"
