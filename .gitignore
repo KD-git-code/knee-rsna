@@ -1,0 +1,31 @@
+# Python caches & artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Model weights, tensors & data caches
+*.pt
+*.pth
+*.npy
+*.npz
+*.parquet
+*.pkl
+*.gguf
+
+# JSONL logs/outputs (keep curated weak labels tracked)
+*.jsonl
+!data/weak_labels_raw.jsonl
+
+# Experiment tracking & staging
+wandb/
+kaggle_staging/
+
+# Environment & OS
+.env
+.DS_Store
+Thumbs.db
