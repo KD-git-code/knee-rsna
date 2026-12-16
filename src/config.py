@@ -88,6 +88,7 @@ class CFG:
     CACHE_DIR: Path | None = None
     PRECOMPUTED_CACHE_DIR: Path | None = None
     WEAK_LABELS_JSONL: Path | None = None
+    TEXT_EMBED_PATH: Path | None = None
 
     # Target labels & canonical MRI series slots
     LABEL_COLS: list[str] = field(default_factory=_default_label_cols)
@@ -152,7 +153,7 @@ class CFG:
     # Contrastive learning defaults
     USE_CONTRASTIVE: bool = False
     CONTRASTIVE_WEIGHT: float = 0.1
-    CONTRASTIVE_QUEUE_SIZE: int = 256
+    CONTRASTIVE_QUEUE_SIZE: int = 128
     TEXT_EMBED_DIM: int = 1024  # e.g. BGE-M3 / Qwen3-Embedding when toggled on
 
     def __post_init__(self) -> None:
@@ -200,6 +201,19 @@ class CFG:
                 self.WEAK_LABELS_JSONL = (
                     LOCAL_PROJECT_ROOT / "data" / "weak_labels_raw.jsonl"
                 )
+        if self.TEXT_EMBED_PATH is None:
+            if self.IS_KAGGLE:
+                text_embed_candidates = [
+                    Path("/kaggle/input/rsna-knee-text-embeds/report_embeddings_bge_m3.pt"),
+                    Path("/kaggle/input/datasets/krishnealdutta/rsna-knee-text-embeds/report_embeddings_bge_m3.pt"),
+                    self.WORKING_DIR / "report_embeddings_bge_m3.pt",
+                ]
+                self.TEXT_EMBED_PATH = next(
+                    (p for p in text_embed_candidates if p.exists()),
+                    self.WORKING_DIR / "report_embeddings_bge_m3.pt",
+                )
+            else:
+                self.TEXT_EMBED_PATH = self.CACHE_DIR / "report_embeddings_bge_m3.pt"
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize configuration to a plain dict for W&B logging."""
