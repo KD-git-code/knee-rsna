@@ -71,14 +71,84 @@ def inject_lora(
 
 
 # ---------------------------------------------------------------------------
-# 2. Per-Label Query Cross-Attention Block
+# 2. Inception-Style Multi-ROI Spatial Pooling (Global + Joint + Lesion ROI)
+# ---------------------------------------------------------------------------
+
+class MultiROISpatialPool(nn.Module):
+    """Parallel Inception-style ROI pooling over a 2D spatial feature map `(N, D, H, W)`.
+
+    Three complementary spatial branches on the *same* backbone feature map (~0% extra backbone cost):
+      1. Global ROI:        full-slice average pool (catches Effusion, Baker's, shaft Fractures)
+      2. Central Joint ROI: middle ~57% box (zooms into ACL, MCL, Menisci, OA cartilage)
+      3. Lesion ROI:        learned 1x1-conv spatial attention softmax (locks onto focal tears/edema)
+    Fuses all 3 branches back to `D` with a residual connection from the global feature.
+    """
+
+    def __init__(self, embed_dim: int, center_frac: float = 0.57, dropout: float = 0.1) -> None:
+        super().__init__()
+        self.center_frac = center_frac
+        self.lesion_attn = nn.Sequential(
+            nn.Conv2d(embed_dim, embed_dim // 4, kernel_size=1),
+            nn.GELU(),
+            nn.Conv2d(embed_dim // 4, 1, kernel_size=1),
+        )
+        self.fuse = nn.Sequential(
+            nn.LayerNorm(embed_dim * 3),
+            nn.Linear(embed_dim * 3, embed_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+        )
+        self.out_norm = nn.LayerNorm(embed_dim)
+
+    def forward(self, feat_map: torch.Tensor) -> torch.Tensor:
+        """Pool `(N, D, H, W)` -> `(N, D)` combining Global, Central-Joint, and Lesion ROIs."""
+        N, D, H, W = feat_map.shape
+
+        # Branch 1: Global ROI (full slice)
+        global_roi = feat_map.mean(dim=(2, 3))  # (N, D)
+
+        # Branch 2: Central Joint ROI (inner box around tibiofemoral/patellofemoral joint)
+        ch = max(1, int(round(H * self.center_frac)))
+        cw = max(1, int(round(W * self.center_frac)))
+        h0 = (H - ch) // 2
+        w0 = (W - cw) // 2
+        joint_roi = feat_map[:, :, h0 : h0 + ch, w0 : w0 + cw].mean(dim=(2, 3))  # (N, D)
+
+        # Branch 3: Learnable Lesion ROI (soft spatial attention over all H*W locations)
+        attn_logits = self.lesion_attn(feat_map).reshape(N, 1, H * W)
+        attn_weights = F.softmax(attn_logits, dim=-1)
+        lesion_roi = (feat_map.reshape(N, D, H * W) * attn_weights).sum(dim=-1)  # (N, D)
+
+        fused = self.fuse(torch.cat([global_roi, joint_roi, lesion_roi], dim=-1))
+        return self.out_norm(global_roi + fused)
+
+
+# ---------------------------------------------------------------------------
+# 3. Per-Label Query Self-Attention + Cross-Attention Block
 # ---------------------------------------------------------------------------
 
 class LabelCrossAttentionBlock(nn.Module):
-    """One Transformer-decoder cross-attention layer: 12 label queries -> 72 (slot, slice) tokens."""
+    """Transformer-decoder layer: optional 12-query self-attention -> cross-attention to 72 tokens -> FFN."""
 
-    def __init__(self, embed_dim: int, num_heads: int = 8, dropout: float = 0.2) -> None:
+    def __init__(
+        self,
+        embed_dim: int,
+        num_heads: int = 8,
+        dropout: float = 0.2,
+        use_self_attn: bool = True,
+    ) -> None:
         super().__init__()
+        self.use_self_attn = use_self_attn
+        if use_self_attn:
+            self.norm_sa = nn.LayerNorm(embed_dim)
+            self.self_attn = nn.MultiheadAttention(
+                embed_dim=embed_dim,
+                num_heads=num_heads,
+                dropout=dropout,
+                batch_first=True,
+            )
+            self.drop_sa = nn.Dropout(dropout)
+
         self.norm_q = nn.LayerNorm(embed_dim)
         self.norm_kv = nn.LayerNorm(embed_dim)
         self.cross_attn = nn.MultiheadAttention(
@@ -108,6 +178,11 @@ class LabelCrossAttentionBlock(nn.Module):
         `key_padding_mask`: `(B, N)` bool tensor where `True` = ignore/missing token.
         Returns updated queries `(B, L, D)` and attention weights `(B, L, N)`.
         """
+        if self.use_self_attn:
+            q_sa = self.norm_sa(queries)
+            sa_out, _ = self.self_attn(q_sa, q_sa, q_sa, need_weights=False)
+            queries = queries + self.drop_sa(sa_out)
+
         q = self.norm_q(queries)
         kv = self.norm_kv(tokens)
         attn_out, attn_weights = self.cross_attn(
@@ -136,6 +211,14 @@ class KneeMRIModelV2(nn.Module):
         self.k_slices = cfg.K_SLICES
         self.n_labels = len(cfg.LABEL_COLS)
         self.use_contrastive = cfg.USE_CONTRASTIVE
+        self.use_multi_roi = getattr(cfg, "USE_MULTI_ROI", False)
+
+        # Optional Inception-style Multi-ROI pooling over the backbone's 2D spatial feature map
+        self.multi_roi_pool = (
+            MultiROISpatialPool(embed_dim=embed_dim, dropout=cfg.BIGRU_DROPOUT)
+            if self.use_multi_roi
+            else None
+        )
 
         # Learned positional (slice depth) and anatomical-slot embeddings
         self.slice_pos_embed = nn.Parameter(torch.randn(1, 1, self.k_slices, embed_dim) * 0.02)
@@ -152,12 +235,13 @@ class KneeMRIModelV2(nn.Module):
         self.gru_norm = nn.LayerNorm(embed_dim)
         self.gru_drop = nn.Dropout(cfg.BIGRU_DROPOUT)
 
-        # 12 learned label queries (one per RSNA finding) + cross-attention over all 6*K tokens
+        # 12 learned label queries (one per RSNA finding) + self/cross-attention over all 6*K tokens
         self.label_queries = nn.Parameter(torch.randn(1, self.n_labels, embed_dim) * 0.02)
         self.label_cross_attn = LabelCrossAttentionBlock(
             embed_dim=embed_dim,
             num_heads=cfg.NUM_ATTN_HEADS,
             dropout=cfg.HEAD_DROPOUT,
+            use_self_attn=getattr(cfg, "USE_QUERY_SELF_ATTN", False),
         )
 
         # Independent linear classifier per finding: (L, D) weight + (L,) bias
@@ -188,6 +272,27 @@ class KneeMRIModelV2(nn.Module):
             self.img_proj = None
             self.text_proj = None
 
+    def _extract_slice_vectors(self, flat_imgs: torch.Tensor) -> torch.Tensor:
+        """Run backbone on `(N, 3, H, W)` -> `(N, D)`, optionally via Multi-ROI spatial pooling."""
+        if not self.use_multi_roi or self.multi_roi_pool is None:
+            return self.backbone(flat_imgs)
+
+        feats = self.backbone.forward_features(flat_imgs)
+        if feats.ndim == 4:
+            # CNN feature map: (N, D, H_p, W_p)
+            return self.multi_roi_pool(feats)
+
+        # ViT / DINOv3 sequence: (N, num_prefix + H_p*W_p, D) -> strip prefix tokens -> (N, D, H_p, W_p)
+        n_prefix = int(getattr(self.backbone, "num_prefix_tokens", 1))
+        patch_tokens = feats[:, n_prefix:, :]
+        N, num_patches, D = patch_tokens.shape
+        grid = int(round(num_patches ** 0.5))
+        if grid * grid != num_patches:
+            # Fallback if a non-square patch grid is encountered
+            return self.backbone.forward_head(feats, pre_logits=True)
+        feat_map = patch_tokens.transpose(1, 2).reshape(N, D, grid, grid)
+        return self.multi_roi_pool(feat_map)
+
     def encode_valid_slots(self, images: torch.Tensor, slot_mask: torch.Tensor) -> torch.Tensor:
         """Run the 2D backbone ONLY on present slots (`slot_mask > 0.5`) to save ~18% compute/VRAM.
 
@@ -199,7 +304,7 @@ class KneeMRIModelV2(nn.Module):
         valid_flat = (slot_mask > 0.5).reshape(B * S)
 
         if valid_flat.all():
-            feats = self.backbone(images.reshape(B * S * K, C, H, W))
+            feats = self._extract_slice_vectors(images.reshape(B * S * K, C, H, W))
             return feats.reshape(B, S, K, self.embed_dim)
 
         if not valid_flat.any():
@@ -207,7 +312,9 @@ class KneeMRIModelV2(nn.Module):
 
         valid_imgs = images.reshape(B * S, K, C, H, W)[valid_flat]  # (N_valid, K, C, H, W)
         n_valid = valid_imgs.shape[0]
-        valid_feats = self.backbone(valid_imgs.reshape(n_valid * K, C, H, W)).reshape(n_valid, K, self.embed_dim)
+        valid_feats = self._extract_slice_vectors(valid_imgs.reshape(n_valid * K, C, H, W)).reshape(
+            n_valid, K, self.embed_dim
+        )
 
         out = torch.zeros((B * S, K, self.embed_dim), device=images.device, dtype=valid_feats.dtype)
         out[valid_flat] = valid_feats
@@ -320,6 +427,8 @@ def build_model(
         f"[build_model] {cfg.BACKBONE_NAME} | embed_dim={embed_dim} | "
         f"trainable={trainable:,}/{total:,} ({100.0 * trainable / total:.2f}%) | "
         f"LoRA={lora_trainable:,} ({len(wrapped_names)} layers) | "
+        f"multi_roi={getattr(cfg, 'USE_MULTI_ROI', False)} | "
+        f"query_sa={getattr(cfg, 'USE_QUERY_SELF_ATTN', False)} | "
         f"contrastive={cfg.USE_CONTRASTIVE}"
     )
     return model, embed_dim

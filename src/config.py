@@ -129,9 +129,11 @@ class CFG:
     GRAD_CLIP_NORM: float = 1.0
     USE_EMA: bool = True
     EMA_DECAY: float = 0.995
-    SLOT_DROPOUT_P: float = 0.15
+    SLOT_DROPOUT_P: float = 0.25
     AUX_WEIGHT: float = 0.15
     NUM_ATTN_HEADS: int = 8
+    USE_MULTI_ROI: bool = True  # Inception-style Global + Central Joint + Learnable Lesion ROI pooling
+    USE_QUERY_SELF_ATTN: bool = True  # 12-query self-attention before cross-attention
     HEAD_DROPOUT: float = 0.2
     BIGRU_DROPOUT: float = 0.1
     NUM_WORKERS: int = 2

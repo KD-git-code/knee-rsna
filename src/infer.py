@@ -108,8 +108,13 @@ def _cfg_from_checkpoint(ckpt_dict: dict[str, Any], base_cfg: CFG) -> CFG:
         "BIGRU_DROPOUT",
         "USE_CONTRASTIVE",
         "TEXT_EMBED_DIM",
+        "USE_MULTI_ROI",
+        "USE_QUERY_SELF_ATTN",
     )
     overrides = {k: saved[k] for k in model_keys if k in saved}
+    # Older checkpoints (02, 05) predated Multi-ROI and Query Self-Attention -> default False
+    overrides.setdefault("USE_MULTI_ROI", False)
+    overrides.setdefault("USE_QUERY_SELF_ATTN", False)
     return CFG(**overrides)
 
 
