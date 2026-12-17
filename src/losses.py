@@ -1,13 +1,19 @@
-"""Loss functions for v2 RSNA Knee MRI training.
+"""Loss functions for v2/v3 RSNA Knee MRI training.
 
 Includes:
-1. `masked_weighted_bce`: calibrated `pos_weight` BCE normalized by `sum(mask * weight)`
-   so gold labels (`weight=1.0`), down-weighted weak labels (`0.25 * conf`), and
-   masked uncertain labels (`mask=0`) combine cleanly.
-2. `masked_aux_bce`: soft "any positive finding" auxiliary regularizer.
-3. `QueuedInfoNCELoss`: MoCo-style FIFO embedding queue (default 256 negatives) so
-   image-report contrastive alignment works even with small micro-batches (`B=4`).
-   Completely inactive when `CFG.USE_CONTRASTIVE = False`.
+1. `asymmetric_focal_bce` (Asymmetric Loss / ASL, Ridnik et al. ICCV 2021):
+   Multi-label focal loss tailored to severe class imbalance + noisy weak labels.
+   Down-weights easy negatives (`gamma_neg=2.0`, probability margin `clip=0.05`) while
+   preserving full gradient on rare positives (`gamma_pos=0.0`), with optional per-label
+   `pos_weight` and EDA-grounded `class_loss_weights`.
+2. `focal_tversky_loss` (Batch-level Focal Tversky):
+   Directly penalizes False Negatives more than False Positives (`beta=0.7 > alpha=0.3`,
+   `gamma=0.75`) to sharpen ranking on rare findings (`Fracture`, `MCL`, `Lateral Meniscus`).
+   Includes a zero-positive batch guard so micro-batches without rare positives stay stable.
+3. `masked_weighted_bce`: standard calibrated BCE (used when `USE_ASL_TVERSKY=False`).
+4. `masked_aux_bce`: soft "any positive finding" auxiliary regularizer.
+5. `QueuedInfoNCELoss`: MoCo-style FIFO embedding queue (128 negatives) for image-report
+   contrastive alignment when `CFG.USE_CONTRASTIVE = True`.
 """
 
 from __future__ import annotations
@@ -25,17 +31,112 @@ def masked_weighted_bce(
     mask: torch.Tensor,
     weight: torch.Tensor,
     pos_weight: torch.Tensor | None = None,
+    class_weights: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute scalar masked weighted BCE and detached per-label loss breakdown `(12,)`."""
     per_elem = F.binary_cross_entropy_with_logits(
         logits, targets, reduction="none", pos_weight=pos_weight
     )
     mw = mask * weight
+    if class_weights is not None:
+        mw = mw * class_weights.view(1, -1)
     weighted = per_elem * mw
     scalar_loss = weighted.sum() / mw.sum().clamp(min=1e-6)
 
-    per_label = (weighted.sum(dim=0) / mw.sum(dim=0).clamp(min=1e-6)).detach()
+    raw_mw = mask * weight
+    per_label = ((per_elem * raw_mw).sum(dim=0) / raw_mw.sum(dim=0).clamp(min=1e-6)).detach()
     return scalar_loss, per_label
+
+
+def asymmetric_focal_bce(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    mask: torch.Tensor,
+    weight: torch.Tensor,
+    pos_weight: torch.Tensor | None = None,
+    class_weights: torch.Tensor | None = None,
+    gamma_neg: float = 2.0,
+    gamma_pos: float = 0.0,
+    clip: float = 0.05,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Asymmetric Focal Loss (ASL) adapted for soft/smoothed targets, masks, and sample weights.
+
+    - Easy negatives with `p < clip` are shifted to 0 probability -> zero gradient noise.
+    - Hard negatives are focal-weighted by `(p_shifted)^gamma_neg`.
+    - Positives keep full gradient (`gamma_pos=0.0`) and optional `pos_weight` scaling.
+    """
+    logits_f = logits.float()
+    targets_f = targets.float()
+    probs = torch.sigmoid(logits_f)
+
+    # Asymmetric probability shifting for negative branch
+    probs_neg = (probs - clip).clamp(min=0.0) if clip > 0.0 else probs
+
+    # Soft-target cross-entropy terms (numerically stable log)
+    log_p = torch.log(probs.clamp(min=1e-6))
+    log_1_minus_p = torch.log((1.0 - probs_neg).clamp(min=1e-6))
+
+    pos_term = -targets_f * log_p
+    if pos_weight is not None:
+        pos_term = pos_term * pos_weight.view(1, -1)
+    if gamma_pos > 0.0:
+        pos_term = pos_term * ((1.0 - probs).clamp(min=0.0) ** gamma_pos)
+
+    neg_term = -(1.0 - targets_f) * log_1_minus_p
+    if gamma_neg > 0.0:
+        neg_term = neg_term * (probs_neg ** gamma_neg)
+
+    per_elem = pos_term + neg_term
+
+    mw = mask * weight
+    if class_weights is not None:
+        mw = mw * class_weights.view(1, -1)
+
+    scalar_loss = (per_elem * mw).sum() / mw.sum().clamp(min=1e-6)
+    raw_mw = mask * weight
+    per_label = ((per_elem * raw_mw).sum(dim=0) / raw_mw.sum(dim=0).clamp(min=1e-6)).detach()
+    return scalar_loss, per_label
+
+
+def focal_tversky_loss(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    mask: torch.Tensor,
+    weight: torch.Tensor,
+    class_weights: torch.Tensor | None = None,
+    alpha: float = 0.3,
+    beta: float = 0.7,
+    gamma: float = 0.75,
+    smooth: float = 1.0,
+) -> torch.Tensor:
+    """Batch-level masked Focal Tversky Loss over the 12 findings.
+
+    With `beta > alpha` (0.7 vs 0.3), False Negatives are penalized more heavily than
+    False Positives. Classes with zero positive targets in the current micro-batch are
+    excluded from the average to prevent noisy gradients on rare classes (`Fracture`).
+    """
+    probs = torch.sigmoid(logits.float())
+    # Crisp positive indicator (handles smoothed weak targets like 0.90 / 0.02 cleanly)
+    y_pos = (targets.float() >= 0.5).float()
+    mw = (mask * weight).float()
+
+    tp = (mw * probs * y_pos).sum(dim=0)
+    fp = (mw * probs * (1.0 - y_pos)).sum(dim=0)
+    fn = (mw * (1.0 - probs) * y_pos).sum(dim=0)
+
+    # Only compute Tversky on classes that actually have >=1 supervised positive in this batch
+    has_pos = (mw * y_pos).sum(dim=0) > 1e-6
+    if not has_pos.any():
+        return logits.new_tensor(0.0, dtype=torch.float32)
+
+    tversky = (tp + smooth) / (tp + alpha * fp + beta * fn + smooth)
+    ftl_per_class = (1.0 - tversky).clamp(min=1e-6) ** gamma
+
+    active_ftl = ftl_per_class[has_pos]
+    if class_weights is not None:
+        cw = class_weights[has_pos]
+        return (active_ftl * cw).sum() / cw.sum().clamp(min=1e-6)
+    return active_ftl.mean()
 
 
 def masked_aux_bce(
@@ -44,7 +145,6 @@ def masked_aux_bce(
     label_mask: torch.Tensor,
 ) -> torch.Tensor:
     """Soft auxiliary loss predicting whether a study has ANY known positive finding."""
-    # Use threshold >= 0.5 so smoothed weak positives (0.90) still count as positive
     any_pos = ((targets >= 0.5).float() * label_mask).max(dim=1).values
     any_mask = label_mask.max(dim=1).values
     per = F.binary_cross_entropy_with_logits(aux_logit, any_pos, reduction="none")
@@ -54,7 +154,7 @@ def masked_aux_bce(
 class QueuedInfoNCELoss(nn.Module):
     """Bidirectional InfoNCE with a FIFO negative queue (solves small-batch contrastive collapse)."""
 
-    def __init__(self, proj_dim: int, queue_size: int = 256, temperature: float = 0.07) -> None:
+    def __init__(self, proj_dim: int, queue_size: int = 128, temperature: float = 0.07) -> None:
         super().__init__()
         self.queue_size = queue_size
         self.temperature = temperature
@@ -106,7 +206,7 @@ class QueuedInfoNCELoss(nn.Module):
 
 
 class CompositeLoss(nn.Module):
-    """Combines calibrated multi-label BCE, soft aux BCE, and optional queued InfoNCE."""
+    """Combines ASL-BCE + Focal Tversky + per-label loss weights + aux BCE + optional InfoNCE."""
 
     def __init__(
         self,
@@ -121,6 +221,15 @@ class CompositeLoss(nn.Module):
         else:
             self.pos_weight = None
 
+        # Normalize per-label loss weights to mean 1.0 so total loss scale stays consistent
+        cw_dict = getattr(cfg, "CLASS_LOSS_WEIGHTS", None)
+        if isinstance(cw_dict, dict) and len(cw_dict) == len(cfg.LABEL_COLS):
+            cw = torch.tensor([float(cw_dict[lbl]) for lbl in cfg.LABEL_COLS], dtype=torch.float32)
+            cw = cw / cw.mean().clamp(min=1e-6)
+            self.register_buffer("class_weights", cw)
+        else:
+            self.class_weights = None
+
         self.contrastive = (
             QueuedInfoNCELoss(proj_dim=proj_dim, queue_size=cfg.CONTRASTIVE_QUEUE_SIZE)
             if cfg.USE_CONTRASTIVE
@@ -133,15 +242,47 @@ class CompositeLoss(nn.Module):
         batch: dict[str, torch.Tensor],
         text_proj: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float], torch.Tensor]:
-        bce, per_label = masked_weighted_bce(
-            outputs["logits"],
-            batch["targets"],
-            batch["label_mask"],
-            batch["label_weight"],
-            pos_weight=self.pos_weight,
-        )
+        use_asl_tversky = getattr(self.cfg, "USE_ASL_TVERSKY", True)
+
+        if use_asl_tversky:
+            bce, per_label = asymmetric_focal_bce(
+                outputs["logits"],
+                batch["targets"],
+                batch["label_mask"],
+                batch["label_weight"],
+                pos_weight=self.pos_weight,
+                class_weights=self.class_weights,
+                gamma_neg=getattr(self.cfg, "ASL_GAMMA_NEG", 2.0),
+                gamma_pos=getattr(self.cfg, "ASL_GAMMA_POS", 0.0),
+                clip=getattr(self.cfg, "ASL_CLIP", 0.05),
+            )
+            tversky = focal_tversky_loss(
+                outputs["logits"],
+                batch["targets"],
+                batch["label_mask"],
+                batch["label_weight"],
+                class_weights=self.class_weights,
+                alpha=getattr(self.cfg, "TVERSKY_ALPHA", 0.3),
+                beta=getattr(self.cfg, "TVERSKY_BETA", 0.7),
+                gamma=getattr(self.cfg, "TVERSKY_GAMMA", 0.75),
+            )
+            tversky_w = float(getattr(self.cfg, "TVERSKY_WEIGHT", 0.25))
+            total = bce + tversky_w * tversky
+            tversky_val = float(tversky.item())
+        else:
+            bce, per_label = masked_weighted_bce(
+                outputs["logits"],
+                batch["targets"],
+                batch["label_mask"],
+                batch["label_weight"],
+                pos_weight=self.pos_weight,
+                class_weights=self.class_weights,
+            )
+            total = bce
+            tversky_val = 0.0
+
         aux = masked_aux_bce(outputs["aux_logit"], batch["targets"], batch["label_mask"])
-        total = bce + self.cfg.AUX_WEIGHT * aux
+        total = total + self.cfg.AUX_WEIGHT * aux
 
         contra_val = 0.0
         if self.contrastive is not None and text_proj is not None and "img_proj" in outputs:
@@ -153,6 +294,7 @@ class CompositeLoss(nn.Module):
         parts = {
             "total": float(total.item()),
             "bce": float(bce.item()),
+            "tversky": tversky_val,
             "aux": float(aux.item()),
             "contrastive": contra_val,
         }

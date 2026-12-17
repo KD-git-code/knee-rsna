@@ -51,6 +51,42 @@ def _default_slot_names() -> list[str]:
     ]
 
 
+def _default_class_head_dropout() -> dict[str, float]:
+    # Initial EDA-derived priors to be refined after post-training error analysis.
+    return {
+        "ACL": 0.20,
+        "MCL": 0.25,
+        "Medial Meniscus": 0.20,
+        "Lateral Meniscus": 0.25,
+        "Medial OA": 0.20,
+        "Lateral OA": 0.25,
+        "PF OA": 0.30,
+        "Effusion": 0.15,
+        "Synovitis": 0.30,
+        "Baker's": 0.25,
+        "Contusion": 0.30,
+        "Fracture": 0.25,
+    }
+
+
+def _default_class_loss_weights() -> dict[str, float]:
+    # Initial EDA-derived priors to be refined after post-training error analysis.
+    return {
+        "ACL": 1.10,
+        "MCL": 1.20,
+        "Medial Meniscus": 1.00,
+        "Lateral Meniscus": 1.25,
+        "Medial OA": 1.00,
+        "Lateral OA": 1.05,
+        "PF OA": 0.90,
+        "Effusion": 0.90,
+        "Synovitis": 0.95,
+        "Baker's": 1.15,
+        "Contusion": 0.95,
+        "Fracture": 1.25,
+    }
+
+
 @dataclass
 class CFG:
     """Project-wide configuration for paths, preprocessing, and training.
@@ -137,7 +173,24 @@ class CFG:
     USE_MULTI_ROI: bool = False  # default False for ViT (keeps DINOv3 CLS token); enabled explicitly for CNNs
     USE_QUERY_SELF_ATTN: bool = False  # disabled permanently due to rank-1 query collapse
     HEAD_DROPOUT: float = 0.2
+    # Initial EDA-derived priors to be refined after post-training error analysis.
+    CLASS_HEAD_DROPOUT: dict[str, float] = field(
+        default_factory=_default_class_head_dropout
+    )
+    CLASS_LOSS_WEIGHTS: dict[str, float] = field(
+        default_factory=_default_class_loss_weights
+    )
     BIGRU_DROPOUT: float = 0.1
+
+    # Asymmetric Focal Loss (ASL) + Focal Tversky defaults
+    USE_ASL_TVERSKY: bool = True
+    ASL_GAMMA_NEG: float = 2.0
+    ASL_GAMMA_POS: float = 0.0
+    ASL_CLIP: float = 0.05
+    TVERSKY_WEIGHT: float = 0.25
+    TVERSKY_ALPHA: float = 0.3
+    TVERSKY_BETA: float = 0.7
+    TVERSKY_GAMMA: float = 0.75
     NUM_WORKERS: int = 2
     PREFETCH_FACTOR: int = 2
     PIN_MEMORY: bool = True

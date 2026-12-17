@@ -337,6 +337,7 @@ def train_fold(
                     {
                         "train/step_loss": parts["total"],
                         "train/bce": parts["bce"],
+                        "train/tversky": parts.get("tversky", 0.0),
                         "train/aux": parts["aux"],
                         "train/contrastive": parts["contrastive"],
                         "train/lr_lora": optimizer.param_groups[0]["lr"],

@@ -196,8 +196,26 @@ class LabelCrossAttentionBlock(nn.Module):
         return queries, attn_weights
 
 
+class ClasswiseDropout(nn.Module):
+    """Applies a distinct Bernoulli dropout rate `p_c` to each of the 12 finding tokens `(B, L, D)`."""
+
+    def __init__(self, drop_rates: list[float]) -> None:
+        super().__init__()
+        self.drop_rates = [float(p) for p in drop_rates]
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if not self.training:
+            return x
+        # Apply per-class dropout cleanly across the L=12 label dimension
+        cols = [
+            F.dropout(x[:, i, :], p=p, training=True) if p > 0.0 else x[:, i, :]
+            for i, p in enumerate(self.drop_rates)
+        ]
+        return torch.stack(cols, dim=1)
+
+
 # ---------------------------------------------------------------------------
-# 3. Main v2 Knee MRI Model
+# 4. Main v2 Knee MRI Model
 # ---------------------------------------------------------------------------
 
 class KneeMRIModelV2(nn.Module):
@@ -246,7 +264,12 @@ class KneeMRIModelV2(nn.Module):
 
         # Independent linear classifier per finding: (L, D) weight + (L,) bias
         self.head_norm = nn.LayerNorm(embed_dim)
-        self.head_drop = nn.Dropout(cfg.HEAD_DROPOUT)
+        class_drop_cfg = getattr(cfg, "CLASS_HEAD_DROPOUT", None)
+        if isinstance(class_drop_cfg, dict) and len(class_drop_cfg) == self.n_labels:
+            drop_list = [float(class_drop_cfg[lbl]) for lbl in cfg.LABEL_COLS]
+            self.head_drop: nn.Module = ClasswiseDropout(drop_list)
+        else:
+            self.head_drop = nn.Dropout(cfg.HEAD_DROPOUT)
         self.head_weight = nn.Parameter(torch.randn(self.n_labels, embed_dim) * 0.02)
         self.head_bias = nn.Parameter(torch.zeros(self.n_labels))
 
