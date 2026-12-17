@@ -77,14 +77,17 @@ def asymmetric_focal_bce(
     log_1_minus_p = torch.log((1.0 - probs_neg).clamp(min=1e-6))
 
     pos_term = -targets_f * log_p
-    if pos_weight is not None:
+    # Only apply pos_weight if gamma_neg == 0; stacking pos_weight + ASL gamma_neg>0 double-counts imbalance
+    if pos_weight is not None and gamma_neg == 0.0:
         pos_term = pos_term * pos_weight.view(1, -1)
     if gamma_pos > 0.0:
-        pos_term = pos_term * ((1.0 - probs).clamp(min=0.0) ** gamma_pos)
+        pos_mod = ((1.0 - probs).clamp(min=0.0) ** gamma_pos).detach()
+        pos_term = pos_term * pos_mod
 
     neg_term = -(1.0 - targets_f) * log_1_minus_p
     if gamma_neg > 0.0:
-        neg_term = neg_term * (probs_neg ** gamma_neg)
+        neg_mod = (probs_neg ** gamma_neg).detach()
+        neg_term = neg_term * neg_mod
 
     per_elem = pos_term + neg_term
 
@@ -242,17 +245,17 @@ class CompositeLoss(nn.Module):
         batch: dict[str, torch.Tensor],
         text_proj: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float], torch.Tensor]:
-        use_asl_tversky = getattr(self.cfg, "USE_ASL_TVERSKY", True)
+        loss_mode = getattr(self.cfg, "LOSS_MODE", "bce_tversky")
 
-        if use_asl_tversky:
+        if loss_mode == "asl_tversky":
             bce, per_label = asymmetric_focal_bce(
                 outputs["logits"],
                 batch["targets"],
                 batch["label_mask"],
                 batch["label_weight"],
-                pos_weight=self.pos_weight,
+                pos_weight=None,  # ASL gamma_neg handles imbalance; never stack pos_weight on top
                 class_weights=self.class_weights,
-                gamma_neg=getattr(self.cfg, "ASL_GAMMA_NEG", 2.0),
+                gamma_neg=getattr(self.cfg, "ASL_GAMMA_NEG", 1.5),
                 gamma_pos=getattr(self.cfg, "ASL_GAMMA_POS", 0.0),
                 clip=getattr(self.cfg, "ASL_CLIP", 0.05),
             )
@@ -262,11 +265,33 @@ class CompositeLoss(nn.Module):
                 batch["label_mask"],
                 batch["label_weight"],
                 class_weights=self.class_weights,
-                alpha=getattr(self.cfg, "TVERSKY_ALPHA", 0.3),
-                beta=getattr(self.cfg, "TVERSKY_BETA", 0.7),
+                alpha=getattr(self.cfg, "TVERSKY_ALPHA", 0.45),
+                beta=getattr(self.cfg, "TVERSKY_BETA", 0.55),
                 gamma=getattr(self.cfg, "TVERSKY_GAMMA", 0.75),
             )
-            tversky_w = float(getattr(self.cfg, "TVERSKY_WEIGHT", 0.25))
+            tversky_w = float(getattr(self.cfg, "TVERSKY_WEIGHT", 0.15))
+            total = bce + tversky_w * tversky
+            tversky_val = float(tversky.item())
+        elif loss_mode == "bce_tversky":
+            bce, per_label = masked_weighted_bce(
+                outputs["logits"],
+                batch["targets"],
+                batch["label_mask"],
+                batch["label_weight"],
+                pos_weight=self.pos_weight,
+                class_weights=self.class_weights,
+            )
+            tversky = focal_tversky_loss(
+                outputs["logits"],
+                batch["targets"],
+                batch["label_mask"],
+                batch["label_weight"],
+                class_weights=self.class_weights,
+                alpha=getattr(self.cfg, "TVERSKY_ALPHA", 0.45),
+                beta=getattr(self.cfg, "TVERSKY_BETA", 0.55),
+                gamma=getattr(self.cfg, "TVERSKY_GAMMA", 0.75),
+            )
+            tversky_w = float(getattr(self.cfg, "TVERSKY_WEIGHT", 0.15))
             total = bce + tversky_w * tversky
             tversky_val = float(tversky.item())
         else:

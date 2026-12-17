@@ -182,14 +182,14 @@ class CFG:
     )
     BIGRU_DROPOUT: float = 0.1
 
-    # Asymmetric Focal Loss (ASL) + Focal Tversky defaults
-    USE_ASL_TVERSKY: bool = True
-    ASL_GAMMA_NEG: float = 2.0
+    # Loss configuration: calibrated BCE + gentle Focal Tversky (no triple-counted imbalance)
+    LOSS_MODE: str = "bce_tversky"  # "bce_tversky" | "asl_tversky" | "bce"
+    ASL_GAMMA_NEG: float = 1.5
     ASL_GAMMA_POS: float = 0.0
     ASL_CLIP: float = 0.05
-    TVERSKY_WEIGHT: float = 0.25
-    TVERSKY_ALPHA: float = 0.3
-    TVERSKY_BETA: float = 0.7
+    TVERSKY_WEIGHT: float = 0.15
+    TVERSKY_ALPHA: float = 0.45
+    TVERSKY_BETA: float = 0.55
     TVERSKY_GAMMA: float = 0.75
     NUM_WORKERS: int = 2
     PREFETCH_FACTOR: int = 2
