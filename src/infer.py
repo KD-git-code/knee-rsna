@@ -110,6 +110,8 @@ def _cfg_from_checkpoint(ckpt_dict: dict[str, Any], base_cfg: CFG) -> CFG:
         "TEXT_EMBED_DIM",
         "USE_MULTI_ROI",
         "USE_QUERY_SELF_ATTN",
+        "BACKBONE_MODE",
+        "CNN_UNFREEZE_STAGES",
     )
     overrides = {k: saved[k] for k in model_keys if k in saved}
     # Older checkpoints (02, 05) predated Multi-ROI and Query Self-Attention -> default False

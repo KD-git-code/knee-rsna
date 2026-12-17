@@ -384,18 +384,49 @@ class KneeMRIModelV2(nn.Module):
 
 
 # ---------------------------------------------------------------------------
-# 4. Single Model-Construction Entry Point (Prevents Stale-Backbone Bugs)
+# 4. Single Model-Construction Entry Point (Supports ViT+LoRA & CNN Fine-Tuning)
 # ---------------------------------------------------------------------------
+
+_CNN_HINTS = ("convnext", "resnet", "resnext", "seresnext", "densenet", "efficientnet", "regnet")
+
+
+def _unfreeze_cnn_stages(backbone: nn.Module, unfreeze_stages: int = 2) -> int:
+    """Unfreeze the last `unfreeze_stages` stages of a timm CNN (`-1` = unfreeze all)."""
+    if unfreeze_stages < 0:
+        for p in backbone.parameters():
+            p.requires_grad = True
+        return sum(p.numel() for p in backbone.parameters() if p.requires_grad)
+
+    # ConvNeXt uses `stages` (0..3); ResNet/SEResNeXt uses `layer1..layer4`
+    stage_prefixes: list[str] = []
+    if hasattr(backbone, "stages"):
+        n_stages = len(backbone.stages)
+        stage_prefixes = [f"stages.{i}." for i in range(max(0, n_stages - unfreeze_stages), n_stages)]
+        stage_prefixes.extend(["norm_pre.", "head."])
+    elif hasattr(backbone, "layer4"):
+        all_layers = ["layer1.", "layer2.", "layer3.", "layer4."]
+        stage_prefixes = all_layers[max(0, 4 - unfreeze_stages) :]
+    else:
+        # Unknown CNN layout: unfreeze all parameters safely
+        for p in backbone.parameters():
+            p.requires_grad = True
+        return sum(p.numel() for p in backbone.parameters() if p.requires_grad)
+
+    for name, p in backbone.named_parameters():
+        if any(name.startswith(pref) for pref in stage_prefixes):
+            p.requires_grad = True
+    return sum(p.numel() for p in backbone.parameters() if p.requires_grad)
+
 
 def build_model(
     cfg: CFG,
     device: torch.device | str,
     pretrained: bool = True,
 ) -> tuple[KneeMRIModelV2, int]:
-    """Construct `KneeMRIModelV2` with frozen backbone + verified LoRA adapters.
+    """Construct `KneeMRIModelV2` with ViT+LoRA or CNN stage fine-tuning.
 
     Always use `build_model(cfg, device)` — never instantiate `KneeMRIModelV2` directly.
-    Pass `pretrained=False` during offline Stage 3 inference before loading a checkpoint.
+    Pass `pretrained=False` during offline inference before loading a checkpoint.
     """
     backbone = timm.create_model(cfg.BACKBONE_NAME, pretrained=pretrained, num_classes=0)
     embed_dim = int(backbone.num_features)
@@ -403,13 +434,27 @@ def build_model(
     for p in backbone.parameters():
         p.requires_grad = False
 
-    backbone, wrapped_names = inject_lora(
-        backbone,
-        r=cfg.LORA_R,
-        alpha=cfg.LORA_ALPHA,
-        dropout=cfg.LORA_DROPOUT,
-    )
-    assert len(wrapped_names) > 0, f"inject_lora wrapped 0 layers on {cfg.BACKBONE_NAME}"
+    mode = getattr(cfg, "BACKBONE_MODE", "auto")
+    is_cnn = any(h in cfg.BACKBONE_NAME.lower() for h in _CNN_HINTS)
+    use_cnn_finetune = (mode == "finetune") or (mode == "auto" and is_cnn)
+
+    if use_cnn_finetune:
+        unfreeze_stages = int(getattr(cfg, "CNN_UNFREEZE_STAGES", 2))
+        backbone_trainable = _unfreeze_cnn_stages(backbone, unfreeze_stages=unfreeze_stages)
+        adapt_desc = f"CNN-finetune(last {unfreeze_stages} stages, {backbone_trainable:,} params)"
+    else:
+        backbone, wrapped_names = inject_lora(
+            backbone,
+            r=cfg.LORA_R,
+            alpha=cfg.LORA_ALPHA,
+            dropout=cfg.LORA_DROPOUT,
+        )
+        assert len(wrapped_names) > 0, f"inject_lora wrapped 0 layers on {cfg.BACKBONE_NAME}"
+        backbone_trainable = sum(
+            p.numel() for n, p in backbone.named_parameters() if "lora" in n and p.requires_grad
+        )
+        assert backbone_trainable > 0, "Zero LoRA parameters are trainable!"
+        adapt_desc = f"LoRA={backbone_trainable:,} ({len(wrapped_names)} layers)"
 
     if hasattr(backbone, "set_grad_checkpointing"):
         backbone.set_grad_checkpointing(enable=cfg.GRAD_CHECKPOINTING)
@@ -418,16 +463,11 @@ def build_model(
 
     total = sum(p.numel() for p in model.parameters())
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    lora_trainable = sum(
-        p.numel() for n, p in model.backbone.named_parameters() if "lora" in n and p.requires_grad
-    )
-    assert lora_trainable > 0, "Zero LoRA parameters are trainable!"
 
     print(
         f"[build_model] {cfg.BACKBONE_NAME} | embed_dim={embed_dim} | "
         f"trainable={trainable:,}/{total:,} ({100.0 * trainable / total:.2f}%) | "
-        f"LoRA={lora_trainable:,} ({len(wrapped_names)} layers) | "
-        f"multi_roi={getattr(cfg, 'USE_MULTI_ROI', False)} | "
+        f"{adapt_desc} | multi_roi={getattr(cfg, 'USE_MULTI_ROI', False)} | "
         f"query_sa={getattr(cfg, 'USE_QUERY_SELF_ATTN', False)} | "
         f"contrastive={cfg.USE_CONTRASTIVE}"
     )

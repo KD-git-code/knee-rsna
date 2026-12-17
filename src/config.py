@@ -114,6 +114,8 @@ class CFG:
     N_GOLD_FOLDS: int = 5
     WEAK_VAL_SIZE: int = 400
     BACKBONE_NAME: str = "vit_small_patch16_dinov3.lvd1689m"  # 1-line swap: vit_base_patch16_dinov3.lvd1689m / convnext_small for ensembling
+    BACKBONE_MODE: str = "auto"  # "auto" uses LoRA for ViT and stage fine-tuning for CNNs
+    CNN_UNFREEZE_STAGES: int = 2  # unfreezes last 2 stages of ConvNeXt/ResNet; -1 for all
     LORA_R: int = 16
     LORA_ALPHA: int = 32
     LORA_DROPOUT: float = 0.1
@@ -132,8 +134,8 @@ class CFG:
     SLOT_DROPOUT_P: float = 0.25
     AUX_WEIGHT: float = 0.15
     NUM_ATTN_HEADS: int = 8
-    USE_MULTI_ROI: bool = True  # Inception-style Global + Central Joint + Learnable Lesion ROI pooling
-    USE_QUERY_SELF_ATTN: bool = True  # 12-query self-attention before cross-attention
+    USE_MULTI_ROI: bool = False  # default False for ViT (keeps DINOv3 CLS token); enabled explicitly for CNNs
+    USE_QUERY_SELF_ATTN: bool = False  # disabled permanently due to rank-1 query collapse
     HEAD_DROPOUT: float = 0.2
     BIGRU_DROPOUT: float = 0.1
     NUM_WORKERS: int = 2

@@ -84,25 +84,25 @@ class ModelEMA:
 # ---------------------------------------------------------------------------
 
 def build_optimizer(model: nn.Module, cfg: CFG) -> torch.optim.AdamW:
-    """Differential-LR AdamW (LoRA vs head) with zero weight decay on norms/biases/embeddings."""
-    no_decay_keys = ("bias", "norm", "embed", "queries")
+    """Differential-LR AdamW (backbone/LoRA vs head) with zero weight decay on norms/biases/embeddings."""
+    no_decay_keys = ("bias", "norm", "bn", "embed", "queries", "gamma")
 
     groups: dict[tuple[str, bool], list[nn.Parameter]] = {
-        ("lora", True): [],
-        ("lora", False): [],
+        ("backbone", True): [],
+        ("backbone", False): [],
         ("head", True): [],
         ("head", False): [],
     }
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        is_lora = "lora" in name
+        is_backbone = name.startswith("backbone.")
         use_decay = (p.ndim >= 2) and (not any(k in name.lower() for k in no_decay_keys))
-        groups[("lora" if is_lora else "head", use_decay)].append(p)
+        groups[("backbone" if is_backbone else "head", use_decay)].append(p)
 
     param_groups = [
-        {"params": groups[("lora", True)], "lr": cfg.LORA_LR, "weight_decay": cfg.WEIGHT_DECAY, "name": "lora_decay"},
-        {"params": groups[("lora", False)], "lr": cfg.LORA_LR, "weight_decay": 0.0, "name": "lora_nodecay"},
+        {"params": groups[("backbone", True)], "lr": cfg.LORA_LR, "weight_decay": cfg.WEIGHT_DECAY, "name": "backbone_decay"},
+        {"params": groups[("backbone", False)], "lr": cfg.LORA_LR, "weight_decay": 0.0, "name": "backbone_nodecay"},
         {"params": groups[("head", True)], "lr": cfg.HEAD_LR, "weight_decay": cfg.WEIGHT_DECAY, "name": "head_decay"},
         {"params": groups[("head", False)], "lr": cfg.HEAD_LR, "weight_decay": 0.0, "name": "head_nodecay"},
     ]
@@ -230,11 +230,13 @@ def train_fold(
     scaler = torch.amp.GradScaler("cuda", enabled=use_cuda)
     ema = ModelEMA(raw_model, decay=cfg.EMA_DECAY) if cfg.USE_EMA else None
 
-    ckpt_dir = cfg.WORKING_DIR / f"checkpoints_fold{fold}"
+    ckpt_dir_name = f"checkpoints_{run_name}" if run_name else f"checkpoints_fold{fold}"
+    ckpt_dir = cfg.WORKING_DIR / ckpt_dir_name
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     last_ckpt_path = ckpt_dir / "last_ckpt.pt"
     best_weak_path = ckpt_dir / "best_weak_model.pt"
     best_gold_path = ckpt_dir / "best_gold_model.pt"
+    val_preds_path = ckpt_dir / f"val_preds_fold{fold}.npz"
 
     start_epoch = 0
     global_step = 0
@@ -399,6 +401,18 @@ def train_fold(
                 best_weak_path, raw_model, ema, optimizer, scheduler, scaler,
                 epoch, global_step, best_weak_auc, best_gold_auc, cfg,
             )
+            # Save OOF/val predictions for fast post-hoc class-wise ensemble weight & calibration tuning
+            np.savez_compressed(
+                val_preds_path,
+                weak_probs=weak_res["probs"],
+                weak_targets=weak_res["targets"],
+                weak_masks=weak_res["masks"],
+                weak_sids=np.array(weak_res["study_ids"]),
+                gold_probs=gold_res["probs"],
+                gold_targets=gold_res["targets"],
+                gold_masks=gold_res["masks"],
+                gold_sids=np.array(gold_res["study_ids"]),
+            )
             print(f"  -> new best weak_val AUC ({best_weak_auc:.4f}) saved to {best_weak_path.name}")
 
         if gold_res["macro_auc"] > best_gold_auc:
@@ -429,5 +443,6 @@ def train_fold(
         "best_weak_path": best_weak_path,
         "best_gold_path": best_gold_path,
         "last_ckpt_path": last_ckpt_path,
+        "val_preds_path": val_preds_path,
         "history": history,
     }
