@@ -263,9 +263,23 @@ def train_fold(
         )
 
     history: list[dict[str, Any]] = []
-    trainable_params = [p for p in raw_model.parameters() if p.requires_grad]
+    # Snapshot which backbone params are intended to be trainable (for Epoch-1 head warmup freeze/unfreeze)
+    backbone_trainable_params = [p for n, p in raw_model.named_parameters() if n.startswith("backbone.") and p.requires_grad]
+    freeze_backbone_epochs = int(getattr(cfg, "FREEZE_BACKBONE_EPOCHS", 0))
 
     for epoch in range(start_epoch, cfg.EPOCHS):
+        # Guardrail for full CNN unfreezing: keep backbone frozen during initial warmup epoch(s)
+        # so random-head gradients don't jolt pretrained low-level filters
+        if freeze_backbone_epochs > 0 and backbone_trainable_params:
+            should_train_backbone = epoch >= freeze_backbone_epochs
+            for p in backbone_trainable_params:
+                p.requires_grad = should_train_backbone
+            if epoch == 0:
+                print(f"[warmup] Epoch 1/{freeze_backbone_epochs}: backbone frozen while new head settles")
+            elif epoch == freeze_backbone_epochs:
+                print(f"[warmup] Epoch {epoch + 1}: unfreezing full backbone ({sum(p.numel() for p in backbone_trainable_params):,} params)")
+
+        trainable_params = [p for p in raw_model.parameters() if p.requires_grad]
         exec_model.train()
         optimizer.zero_grad(set_to_none=True)
 

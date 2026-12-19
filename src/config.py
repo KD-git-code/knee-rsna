@@ -123,6 +123,7 @@ class CFG:
     TEST_SERIES_DIR: Path | None = None
     CACHE_DIR: Path | None = None
     PRECOMPUTED_CACHE_DIR: Path | None = None
+    ROI110_CACHE_DIR: Path | None = None
     WEAK_LABELS_JSONL: Path | None = None
     TEXT_EMBED_PATH: Path | None = None
 
@@ -151,13 +152,15 @@ class CFG:
     WEAK_VAL_SIZE: int = 400
     BACKBONE_NAME: str = "vit_small_patch16_dinov3.lvd1689m"  # 1-line swap: vit_base_patch16_dinov3.lvd1689m / convnext_small for ensembling
     BACKBONE_MODE: str = "auto"  # "auto" uses LoRA for ViT and stage fine-tuning for CNNs
-    CNN_UNFREEZE_STAGES: int = 2  # unfreezes last 2 stages of ConvNeXt/ResNet; -1 for all
+    CNN_UNFREEZE_STAGES: int = -1  # -1 = full CNN fine-tuning (guarded by drop_path, Epoch-1 freeze, grad_ckpt)
+    DROP_PATH_RATE: float = 0.0
+    FREEZE_BACKBONE_EPOCHS: int = 1  # freeze backbone during Epoch 1 while random head settles
     LORA_R: int = 16
     LORA_ALPHA: int = 32
     LORA_DROPOUT: float = 0.1
     LORA_LR: float = 1e-4
     HEAD_LR: float = 1e-3
-    WEIGHT_DECAY: float = 0.01
+    WEIGHT_DECAY: float = 0.02
     EPOCHS: int = 15
     BATCH_SIZE: int = 4  # micro-batch per step on 1xT4 (clean VRAM with grad checkpointing off)
     GRAD_ACCUM_STEPS: int = 2  # effective batch = 8
@@ -169,6 +172,8 @@ class CFG:
     EMA_DECAY: float = 0.995
     SLOT_DROPOUT_P: float = 0.25
     AUX_WEIGHT: float = 0.15
+    PROJ_DIM: int | None = 256  # bottleneck projection before Cross-Attention (keeps head <1M across ViT/ConvNeXt/ResNet50d)
+    USE_BIGRU: bool = False  # disabled in v3 to avoid slice smearing
     NUM_ATTN_HEADS: int = 8
     USE_MULTI_ROI: bool = False  # default False for ViT (keeps DINOv3 CLS token); enabled explicitly for CNNs
     USE_QUERY_SELF_ATTN: bool = False  # disabled permanently due to rank-1 query collapse
@@ -248,6 +253,37 @@ class CFG:
                 )
             else:
                 self.PRECOMPUTED_CACHE_DIR = self.CACHE_DIR
+        if self.ROI110_CACHE_DIR is None:
+            if self.IS_KAGGLE:
+                roi110_candidates = [
+                    Path("/kaggle/input/rsna-knee-cache-roi110"),
+                    Path("/kaggle/input/datasets/krishnealdutta/rsna-knee-cache-roi110"),
+                ]
+                resolved_roi110: Path | None = None
+                for cand in roi110_candidates:
+                    if cand.exists():
+                        if (cand / "cache_roi110" / "volumes").is_dir():
+                            resolved_roi110 = cand / "cache_roi110"
+                        elif (cand / "cache" / "volumes").is_dir():
+                            resolved_roi110 = cand / "cache"
+                        elif (cand / "volumes").is_dir():
+                            resolved_roi110 = cand
+                        elif (cand / "cache_roi110").is_dir():
+                            resolved_roi110 = cand / "cache_roi110"
+                        elif (cand / "cache").is_dir():
+                            resolved_roi110 = cand / "cache"
+                        else:
+                            resolved_roi110 = cand
+                        break
+                self.ROI110_CACHE_DIR = (
+                    resolved_roi110
+                    if resolved_roi110 is not None
+                    else self.WORKING_DIR / "cache_roi110"
+                )
+            else:
+                self.ROI110_CACHE_DIR = Path("D:/rsna_cache_roi110")
+        else:
+            self.ROI110_CACHE_DIR = Path(self.ROI110_CACHE_DIR)
         if self.WEAK_LABELS_JSONL is None:
             kaggle_weak_labels = Path(
                 "/kaggle/input/rsna-knee-code/data/weak_labels_raw.jsonl"

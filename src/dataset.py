@@ -52,9 +52,17 @@ def _apply_study_augmentations(
     """
     S, K, H, W = volume_f32.shape
 
-    # 1. Study-consistent horizontal flip
+    # 1. 3D-accurate Left <-> Right knee mirror:
+    #    - Coronal & Axial slots (indices 2..5): flip width horizontally (medial <-> lateral)
+    #    - Sagittal slots (indices 0..1): reverse slice order along K (medial <-> lateral, keeps patella anterior!)
     if random.random() < cfg.AUG_HFLIP_P:
-        volume_f32 = volume_f32[:, :, :, ::-1].copy()
+        volume_f32 = volume_f32.copy()
+        sag_idxs = [i for i, (plane, _) in enumerate(cfg.CANONICAL_SLOTS) if plane == "Sagittal"]
+        other_idxs = [i for i, (plane, _) in enumerate(cfg.CANONICAL_SLOTS) if plane != "Sagittal"]
+        if sag_idxs:
+            volume_f32[sag_idxs] = volume_f32[sag_idxs, ::-1, :, :]
+        if other_idxs:
+            volume_f32[other_idxs] = volume_f32[other_idxs, :, :, ::-1]
 
     # 2. Study-consistent mild affine (rotation + shift + scale)
     if random.random() < cfg.AUG_AFFINE_P:

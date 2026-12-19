@@ -112,11 +112,17 @@ def _cfg_from_checkpoint(ckpt_dict: dict[str, Any], base_cfg: CFG) -> CFG:
         "USE_QUERY_SELF_ATTN",
         "BACKBONE_MODE",
         "CNN_UNFREEZE_STAGES",
+        "PROJ_DIM",
+        "USE_BIGRU",
+        "DROP_PATH_RATE",
     )
     overrides = {k: saved[k] for k in model_keys if k in saved}
-    # Older checkpoints (02, 05) predated Multi-ROI and Query Self-Attention -> default False
+    # Older checkpoints (02, 05, 07-v1) predated v3 bottleneck & BiGRU removal -> preserve exact architecture
     overrides.setdefault("USE_MULTI_ROI", False)
     overrides.setdefault("USE_QUERY_SELF_ATTN", False)
+    overrides.setdefault("PROJ_DIM", None)
+    overrides.setdefault("USE_BIGRU", True)
+    overrides.setdefault("DROP_PATH_RATE", 0.0)
     return CFG(**overrides)
 
 
@@ -178,8 +184,11 @@ def predict_single_model(
             probs = torch.sigmoid(logits.float())
 
             if use_tta:
-                # Flip width dimension (-1) identically across all slots & slices
-                logits_flip = model(torch.flip(images, dims=[-1]), slot_mask, slot_dropout_p=0.0)["logits"]
+                # 3D-accurate Left <-> Right knee mirror: flip Coronal/Axial width, reverse Sagittal slice order
+                mirrored = images.clone()
+                mirrored[:, 0:2] = torch.flip(mirrored[:, 0:2], dims=[2])
+                mirrored[:, 2:6] = torch.flip(mirrored[:, 2:6], dims=[-1])
+                logits_flip = model(mirrored, slot_mask, slot_dropout_p=0.0)["logits"]
                 probs = 0.5 * (probs + torch.sigmoid(logits_flip.float()))
 
         all_sids.extend(batch["study_id"])

@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import json
 import os
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+import io
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -152,11 +154,12 @@ def build_series_routing_table(
         for row in series_df.itertuples(index=False)
     ]
 
-    workers = max_workers or min(8, max(1, (os.cpu_count() or 2)))
+    # Network-mounted GCS FUSE header reads are I/O-bound -> 16 threads is ~3-4x faster than 4 processes
+    workers = max_workers or min(16, max(4, (os.cpu_count() or 2) * 4))
     records: list[dict[str, Any]] = []
 
-    if workers > 1 and len(tasks) > 32:
-        with ProcessPoolExecutor(max_workers=workers) as ex:
+    if workers > 1 and len(tasks) > 16:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
             futures = [ex.submit(_route_one_series, t) for t in tasks]
             for fut in tqdm(as_completed(futures), total=len(futures), desc="Routing & sorting series"):
                 res = fut.result()
@@ -365,8 +368,17 @@ def extract_study_volume(
 # 5. Parallel, Resumable Per-Study .npz Cache Builder
 # ---------------------------------------------------------------------------
 
+def _savez_fast(path: Path, **arrays: np.ndarray) -> None:
+    """Write a standard `.npz` archive with zlib level 1 (~3x faster than np.savez_compressed)."""
+    with zipfile.ZipFile(path, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+        for name, arr in arrays.items():
+            buf = io.BytesIO()
+            np.save(buf, arr, allow_pickle=False)
+            zf.writestr(f"{name}.npy", buf.getvalue())
+
+
 def _cache_one_study(args: tuple[str, list[dict[str, Any]], str, str, dict[str, Any]]) -> tuple[str, int, list[dict[str, Any]]]:
-    """Worker process: extract and save `<study_id>.npz` (compressed uint8 + slot_mask)."""
+    """Worker process: extract and save `<study_id>.npz` (fast level-1 compressed uint8 + slot_mask)."""
     study_id, study_rows, series_dir_str, out_dir_str, cfg_kwargs = args
     out_path = Path(out_dir_str) / f"{study_id}.npz"
     if out_path.exists():
@@ -383,7 +395,7 @@ def _cache_one_study(args: tuple[str, list[dict[str, Any]], str, str, dict[str, 
     )
     # Atomic write: write to .tmp then rename so interrupted runs never leave partial .npz files
     tmp_path = out_path.with_suffix(".tmp.npz")
-    np.savez_compressed(tmp_path, volume=volume, slot_mask=slot_mask)
+    _savez_fast(tmp_path, volume=volume, slot_mask=slot_mask)
     tmp_path.replace(out_path)
     return study_id, int(out_path.stat().st_size), corrupt
 

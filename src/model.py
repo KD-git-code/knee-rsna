@@ -219,77 +219,97 @@ class ClasswiseDropout(nn.Module):
 # ---------------------------------------------------------------------------
 
 class KneeMRIModelV2(nn.Module):
-    """DINOv3/ConvNeXt + LoRA -> BiGRU across slices -> 12-Query Cross-Attention."""
+    """Backbone (DINOv3+LoRA or Full CNN) -> Bottleneck -> (opt BiGRU) -> 12-Query Cross-Attention."""
 
     def __init__(self, backbone: nn.Module, embed_dim: int, cfg: CFG) -> None:
         super().__init__()
         self.backbone = backbone
-        self.embed_dim = embed_dim
+        self.raw_embed_dim = embed_dim
         self.n_slots = len(cfg.CANONICAL_SLOTS)
         self.k_slices = cfg.K_SLICES
         self.n_labels = len(cfg.LABEL_COLS)
         self.use_contrastive = cfg.USE_CONTRASTIVE
         self.use_multi_roi = getattr(cfg, "USE_MULTI_ROI", False)
+        self.use_bigru = getattr(cfg, "USE_BIGRU", False)
 
-        # Optional Inception-style Multi-ROI pooling over the backbone's 2D spatial feature map
+        # Bottleneck projection (`PROJ_DIM = 256` keeps head <1M params across DINOv3/ConvNeXt/ResNet50d)
+        proj_dim_cfg = getattr(cfg, "PROJ_DIM", None)
+        if proj_dim_cfg is not None and int(proj_dim_cfg) > 0:
+            self.embed_dim = int(proj_dim_cfg)
+            self.feat_proj: nn.Module = nn.Sequential(
+                nn.LayerNorm(embed_dim),
+                nn.Linear(embed_dim, self.embed_dim),
+                nn.GELU(),
+                nn.Dropout(cfg.BIGRU_DROPOUT),
+            )
+        else:
+            self.embed_dim = embed_dim
+            self.feat_proj = nn.Identity()
+
+        # Optional legacy Multi-ROI pooling (kept only for backward compatibility; disabled in v3)
         self.multi_roi_pool = (
             MultiROISpatialPool(embed_dim=embed_dim, dropout=cfg.BIGRU_DROPOUT)
             if self.use_multi_roi
             else None
         )
 
-        # Learned positional (slice depth) and anatomical-slot embeddings
-        self.slice_pos_embed = nn.Parameter(torch.randn(1, 1, self.k_slices, embed_dim) * 0.02)
-        self.slot_embed = nn.Parameter(torch.randn(1, self.n_slots, 1, embed_dim) * 0.02)
+        # Learned positional (slice depth) and anatomical-slot embeddings in bottleneck dim
+        self.slice_pos_embed = nn.Parameter(torch.randn(1, 1, self.k_slices, self.embed_dim) * 0.02)
+        self.slot_embed = nn.Parameter(torch.randn(1, self.n_slots, 1, self.embed_dim) * 0.02)
 
-        # Through-plane 3D sequence encoder across the K ordered slices within each slot
-        self.slice_gru = nn.GRU(
-            input_size=embed_dim,
-            hidden_size=embed_dim // 2,
-            num_layers=1,
-            batch_first=True,
-            bidirectional=True,
-        )
-        self.gru_norm = nn.LayerNorm(embed_dim)
-        self.gru_drop = nn.Dropout(cfg.BIGRU_DROPOUT)
+        # Optional BiGRU (disabled by default in v3 to prevent slice smearing and reduce head bloat)
+        if self.use_bigru:
+            self.slice_gru: nn.Module | None = nn.GRU(
+                input_size=self.embed_dim,
+                hidden_size=self.embed_dim // 2,
+                num_layers=1,
+                batch_first=True,
+                bidirectional=True,
+            )
+            self.gru_norm: nn.Module | None = nn.LayerNorm(self.embed_dim)
+            self.gru_drop: nn.Module | None = nn.Dropout(cfg.BIGRU_DROPOUT)
+        else:
+            self.slice_gru = None
+            self.gru_norm = None
+            self.gru_drop = None
 
-        # 12 learned label queries (one per RSNA finding) + self/cross-attention over all 6*K tokens
-        self.label_queries = nn.Parameter(torch.randn(1, self.n_labels, embed_dim) * 0.02)
+        # 12 learned label queries (one per RSNA finding) + cross-attention over all 6*K tokens
+        self.label_queries = nn.Parameter(torch.randn(1, self.n_labels, self.embed_dim) * 0.02)
         self.label_cross_attn = LabelCrossAttentionBlock(
-            embed_dim=embed_dim,
+            embed_dim=self.embed_dim,
             num_heads=cfg.NUM_ATTN_HEADS,
             dropout=cfg.HEAD_DROPOUT,
             use_self_attn=getattr(cfg, "USE_QUERY_SELF_ATTN", False),
         )
 
         # Independent linear classifier per finding: (L, D) weight + (L,) bias
-        self.head_norm = nn.LayerNorm(embed_dim)
+        self.head_norm = nn.LayerNorm(self.embed_dim)
         class_drop_cfg = getattr(cfg, "CLASS_HEAD_DROPOUT", None)
         if isinstance(class_drop_cfg, dict) and len(class_drop_cfg) == self.n_labels:
             drop_list = [float(class_drop_cfg[lbl]) for lbl in cfg.LABEL_COLS]
             self.head_drop: nn.Module = ClasswiseDropout(drop_list)
         else:
             self.head_drop = nn.Dropout(cfg.HEAD_DROPOUT)
-        self.head_weight = nn.Parameter(torch.randn(self.n_labels, embed_dim) * 0.02)
+        self.head_weight = nn.Parameter(torch.randn(self.n_labels, self.embed_dim) * 0.02)
         self.head_bias = nn.Parameter(torch.zeros(self.n_labels))
 
         # Soft auxiliary "any abnormal finding" head (regularizes shared representation)
         self.aux_any_abnormal = nn.Sequential(
-            nn.LayerNorm(embed_dim),
+            nn.LayerNorm(self.embed_dim),
             nn.Dropout(cfg.HEAD_DROPOUT),
-            nn.Linear(embed_dim, 1),
+            nn.Linear(self.embed_dim, 1),
         )
 
         # Optional contrastive projection heads (only instantiated when toggled ON)
         if self.use_contrastive:
-            proj_dim = min(256, embed_dim)
+            contra_dim = min(256, self.embed_dim)
             self.img_proj = nn.Sequential(
-                nn.LayerNorm(embed_dim),
-                nn.Linear(embed_dim, proj_dim),
+                nn.LayerNorm(self.embed_dim),
+                nn.Linear(self.embed_dim, contra_dim),
             )
             self.text_proj = nn.Sequential(
                 nn.LayerNorm(cfg.TEXT_EMBED_DIM),
-                nn.Linear(cfg.TEXT_EMBED_DIM, proj_dim),
+                nn.Linear(cfg.TEXT_EMBED_DIM, contra_dim),
             )
         else:
             self.img_proj = None
@@ -328,16 +348,16 @@ class KneeMRIModelV2(nn.Module):
 
         if valid_flat.all():
             feats = self._extract_slice_vectors(images.reshape(B * S * K, C, H, W))
-            return feats.reshape(B, S, K, self.embed_dim)
+            return self.feat_proj(feats).reshape(B, S, K, self.embed_dim)
 
         if not valid_flat.any():
             return torch.zeros((B, S, K, self.embed_dim), device=images.device, dtype=images.dtype)
 
         valid_imgs = images.reshape(B * S, K, C, H, W)[valid_flat]  # (N_valid, K, C, H, W)
         n_valid = valid_imgs.shape[0]
-        valid_feats = self._extract_slice_vectors(valid_imgs.reshape(n_valid * K, C, H, W)).reshape(
-            n_valid, K, self.embed_dim
-        )
+        valid_feats = self.feat_proj(
+            self._extract_slice_vectors(valid_imgs.reshape(n_valid * K, C, H, W))
+        ).reshape(n_valid, K, self.embed_dim)
 
         out = torch.zeros((B * S, K, self.embed_dim), device=images.device, dtype=valid_feats.dtype)
         out[valid_flat] = valid_feats
@@ -361,15 +381,16 @@ class KneeMRIModelV2(nn.Module):
         """Forward pass returning logits, aux_logit, attention map `(B, 12, 6, K)`, and study_embed."""
         B, S, K = images.shape[:3]
 
-        # 1. Masked 2D backbone feature extraction -> (B, S, K, D)
+        # 1. Masked 2D backbone feature extraction + bottleneck projection -> (B, S, K, D)
         slice_feats = self.encode_valid_slots(images, slot_mask)
 
-        # 2. Through-plane BiGRU context per slot (with residual + slice positional embedding)
+        # 2. Add slice positional embedding (+ optional BiGRU if enabled)
         x = slice_feats + self.slice_pos_embed[:, :, :K, :]
-        x_flat = x.reshape(B * S, K, self.embed_dim)
-        self.slice_gru.flatten_parameters()
-        gru_out, _ = self.slice_gru(x_flat)
-        x = self.gru_norm(x + self.gru_drop(gru_out.reshape(B, S, K, self.embed_dim)))
+        if self.use_bigru and self.slice_gru is not None and self.gru_norm is not None and self.gru_drop is not None:
+            x_flat = x.reshape(B * S, K, self.embed_dim)
+            self.slice_gru.flatten_parameters()
+            gru_out, _ = self.slice_gru(x_flat)
+            x = self.gru_norm(x + self.gru_drop(gru_out.reshape(B, S, K, self.embed_dim)))
 
         # 3. Add anatomical slot embeddings & flatten to (B, S*K, D) tokens
         x = x + self.slot_embed[:, :S, :, :]
@@ -451,7 +472,15 @@ def build_model(
     Always use `build_model(cfg, device)` — never instantiate `KneeMRIModelV2` directly.
     Pass `pretrained=False` during offline inference before loading a checkpoint.
     """
-    backbone = timm.create_model(cfg.BACKBONE_NAME, pretrained=pretrained, num_classes=0)
+    drop_path = float(getattr(cfg, "DROP_PATH_RATE", 0.0))
+    create_kwargs = {"pretrained": pretrained, "num_classes": 0}
+    if drop_path > 0.0:
+        create_kwargs["drop_path_rate"] = drop_path
+    try:
+        backbone = timm.create_model(cfg.BACKBONE_NAME, **create_kwargs)
+    except TypeError:
+        create_kwargs.pop("drop_path_rate", None)
+        backbone = timm.create_model(cfg.BACKBONE_NAME, **create_kwargs)
     embed_dim = int(backbone.num_features)
 
     for p in backbone.parameters():
@@ -488,10 +517,9 @@ def build_model(
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
 
     print(
-        f"[build_model] {cfg.BACKBONE_NAME} | embed_dim={embed_dim} | "
+        f"[build_model] {cfg.BACKBONE_NAME} | raw_dim={embed_dim} -> proj_dim={model.embed_dim} | "
         f"trainable={trainable:,}/{total:,} ({100.0 * trainable / total:.2f}%) | "
-        f"{adapt_desc} | multi_roi={getattr(cfg, 'USE_MULTI_ROI', False)} | "
-        f"query_sa={getattr(cfg, 'USE_QUERY_SELF_ATTN', False)} | "
-        f"contrastive={cfg.USE_CONTRASTIVE}"
+        f"{adapt_desc} | bigru={model.use_bigru} | multi_roi={model.use_multi_roi} | "
+        f"drop_path={drop_path} | contrastive={cfg.USE_CONTRASTIVE}"
     )
-    return model, embed_dim
+    return model, model.embed_dim
