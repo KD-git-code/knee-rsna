@@ -266,10 +266,12 @@ def train_fold(
     # Snapshot which backbone params are intended to be trainable (for Epoch-1 head warmup freeze/unfreeze)
     backbone_trainable_params = [p for n, p in raw_model.named_parameters() if n.startswith("backbone.") and p.requires_grad]
     freeze_backbone_epochs = int(getattr(cfg, "FREEZE_BACKBONE_EPOCHS", 0))
+    tversky_warmup = int(getattr(cfg, "TVERSKY_WARMUP_EPOCHS", 3))
+    tversky_ramp = max(1, int(getattr(cfg, "TVERSKY_RAMP_EPOCHS", 3)))
+    contra_warmup = int(getattr(cfg, "CONTRASTIVE_WARMUP_EPOCHS", 1))
 
     for epoch in range(start_epoch, cfg.EPOCHS):
         # Guardrail for full CNN unfreezing: keep backbone frozen during initial warmup epoch(s)
-        # so random-head gradients don't jolt pretrained low-level filters
         if freeze_backbone_epochs > 0 and backbone_trainable_params:
             should_train_backbone = epoch >= freeze_backbone_epochs
             for p in backbone_trainable_params:
@@ -278,6 +280,16 @@ def train_fold(
                 print(f"[warmup] Epoch 1/{freeze_backbone_epochs}: backbone frozen while new head settles")
             elif epoch == freeze_backbone_epochs:
                 print(f"[warmup] Epoch {epoch + 1}: unfreezing full backbone ({sum(p.numel() for p in backbone_trainable_params):,} params)")
+
+        # Generous loss warmup curriculum:
+        # - Focal Tversky: 0.0 for epochs 0..tversky_warmup-1, then linear ramp 0->1 over tversky_ramp epochs
+        # - Contrastive:   0.0 during Epoch 1 head warmup, then 1.0 from Epoch 2+
+        if epoch < tversky_warmup:
+            tversky_scale = 0.0
+        else:
+            tversky_scale = min(1.0, float(epoch - tversky_warmup + 1) / float(tversky_ramp))
+        contra_scale = 0.0 if epoch < contra_warmup else 1.0
+        print(f"[curriculum] Epoch {epoch + 1}: tversky_scale={tversky_scale:.2f} | contra_scale={contra_scale:.2f}")
 
         trainable_params = [p for p in raw_model.parameters() if p.requires_grad]
         exec_model.train()
@@ -316,7 +328,10 @@ def train_fold(
                     if (cfg.USE_CONTRASTIVE and raw_model.text_proj is not None and "text_embed" in batch_gpu)
                     else None
                 )
-                loss, parts, per_label = criterion(outputs, batch_gpu, text_proj=text_proj)
+                loss, parts, per_label = criterion(
+                    outputs, batch_gpu, text_proj=text_proj,
+                    tversky_scale=tversky_scale, contra_scale=contra_scale,
+                )
                 scaled_loss = loss / cfg.GRAD_ACCUM_STEPS
 
             scaler.scale(scaled_loss).backward()
@@ -378,6 +393,8 @@ def train_fold(
             "train/epoch_loss": float(np.mean(epoch_losses)),
             "train/epoch_bce": float(np.mean(epoch_bce)),
             "train/epoch_aux": float(np.mean(epoch_aux)),
+            "train/tversky_scale": tversky_scale,
+            "train/contra_scale": contra_scale,
             "val_gold/macro_auc": gold_res["macro_auc"],
             "val_gold/mean_brier": gold_res["mean_brier"],
             "val_weak/macro_auc": weak_res["macro_auc"],

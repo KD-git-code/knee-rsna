@@ -39,9 +39,9 @@ def evaluate_loader(
     all_masks: list[np.ndarray] = []
     all_sids: list[str] = []
 
-    # Accumulate per-label slot attention: sum over K slices -> (B, 12, 6)
+    # Accumulate per-label slot attention: sum over K slices -> (B, 12, S) where S=6 or 12 (dual-scale)
     n_labels = len(cfg.LABEL_COLS)
-    n_slots = len(cfg.CANONICAL_SLOTS)
+    n_slots = len(cfg.CANONICAL_SLOTS) * (2 if getattr(cfg, "USE_DUAL_SCALE", False) else 1)
     slot_attn_sum = np.zeros((n_labels, n_slots), dtype=np.float64)
     slot_present_count = np.zeros((1, n_slots), dtype=np.float64)
 
@@ -155,11 +155,13 @@ def plot_label_slot_attention(
     import seaborn as sns
 
     df = pd.DataFrame(mean_label_slot_attn, index=label_cols, columns=slot_names)
-    fig, ax = plt.subplots(figsize=(9, 6))
+    fig_w = max(9, int(len(slot_names) * 1.1))
+    fig, ax = plt.subplots(figsize=(fig_w, 6))
     sns.heatmap(df, annot=True, fmt=".2f", cmap="YlGnBu", vmin=0.0, ax=ax)
     ax.set_title("Per-Label Cross-Attention Mass by MRI Slot (when slot present)")
-    ax.set_xlabel("Canonical Slot")
+    ax.set_xlabel("Canonical Slot" if len(slot_names) == 6 else "Dual-Scale Slot (180mm Global | 110mm Joint ROI)")
     ax.set_ylabel("RSNA Finding")
+    plt.xticks(rotation=35, ha="right")
     plt.tight_layout()
     return fig
 

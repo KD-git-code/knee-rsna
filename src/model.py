@@ -231,6 +231,8 @@ class KneeMRIModelV2(nn.Module):
         self.use_contrastive = cfg.USE_CONTRASTIVE
         self.use_multi_roi = getattr(cfg, "USE_MULTI_ROI", False)
         self.use_bigru = getattr(cfg, "USE_BIGRU", False)
+        self.use_dual_scale = getattr(cfg, "USE_DUAL_SCALE", False)
+        self.scale_dropout_p = float(getattr(cfg, "SCALE_DROPOUT_P", 0.15))
 
         # Bottleneck projection (`PROJ_DIM = 256` keeps head <1M params across DINOv3/ConvNeXt/ResNet50d)
         proj_dim_cfg = getattr(cfg, "PROJ_DIM", None)
@@ -253,9 +255,14 @@ class KneeMRIModelV2(nn.Module):
             else None
         )
 
-        # Learned positional (slice depth) and anatomical-slot embeddings in bottleneck dim
+        # Learned positional (slice depth), anatomical-slot, and optional dual-scale embeddings
         self.slice_pos_embed = nn.Parameter(torch.randn(1, 1, self.k_slices, self.embed_dim) * 0.02)
         self.slot_embed = nn.Parameter(torch.randn(1, self.n_slots, 1, self.embed_dim) * 0.02)
+        self.scale_embed = (
+            nn.Parameter(torch.randn(1, 2, 1, 1, self.embed_dim) * 0.02)
+            if self.use_dual_scale
+            else None
+        )
 
         # Optional BiGRU (disabled by default in v3 to prevent slice smearing and reduce head bloat)
         if self.use_bigru:
@@ -364,13 +371,33 @@ class KneeMRIModelV2(nn.Module):
         return out.reshape(B, S, K, self.embed_dim)
 
     def _apply_slot_dropout(self, slot_mask: torch.Tensor, slot_dropout_p: float) -> torch.Tensor:
-        """Randomly drop present slots during training while guaranteeing >=1 slot survives."""
-        if not self.training or slot_dropout_p <= 0.0:
+        """Apply optional Scale Dropout (dual-scale) + Slot Dropout while guaranteeing >=1 slot survives."""
+        if not self.training:
             return slot_mask
-        drop = (torch.rand_like(slot_mask) < slot_dropout_p).to(slot_mask.dtype)
-        eff = slot_mask * (1.0 - drop)
-        # Never drop every present slot for a study
-        return torch.where(eff.sum(dim=1, keepdim=True) == 0, slot_mask, eff)
+
+        eff = slot_mask
+        # Dual-scale guardrail: occasionally drop an entire scale (180mm or 110mm) so neither dominates
+        if self.use_dual_scale and self.scale_dropout_p > 0.0 and eff.shape[1] == self.n_slots * 2:
+            B = eff.shape[0]
+            rand = torch.rand((B, 1), device=eff.device)
+            drop_global = (rand < (self.scale_dropout_p * 0.5)).to(eff.dtype)
+            drop_roi = ((rand >= (self.scale_dropout_p * 0.5)) & (rand < self.scale_dropout_p)).to(eff.dtype)
+            scale_keep = torch.cat(
+                [
+                    (1.0 - drop_global).expand(B, self.n_slots),
+                    (1.0 - drop_roi).expand(B, self.n_slots),
+                ],
+                dim=1,
+            )
+            eff_scaled = eff * scale_keep
+            eff = torch.where(eff_scaled.sum(dim=1, keepdim=True) == 0, eff, eff_scaled)
+
+        if slot_dropout_p > 0.0:
+            drop = (torch.rand_like(eff) < slot_dropout_p).to(eff.dtype)
+            eff_slot = eff * (1.0 - drop)
+            eff = torch.where(eff_slot.sum(dim=1, keepdim=True) == 0, eff, eff_slot)
+
+        return eff
 
     def forward(
         self,
@@ -392,8 +419,14 @@ class KneeMRIModelV2(nn.Module):
             gru_out, _ = self.slice_gru(x_flat)
             x = self.gru_norm(x + self.gru_drop(gru_out.reshape(B, S, K, self.embed_dim)))
 
-        # 3. Add anatomical slot embeddings & flatten to (B, S*K, D) tokens
-        x = x + self.slot_embed[:, :S, :, :]
+        # 3. Add anatomical slot embeddings (+ factorized 180mm vs 110mm scale embeddings if dual-scale)
+        if self.use_dual_scale and self.scale_embed is not None and S == self.n_slots * 2:
+            # Reshape (B, 2*n_slots, K, D) -> (B, 2, n_slots, K, D) so slot_embed & scale_embed broadcast cleanly
+            x_2s = x.reshape(B, 2, self.n_slots, K, self.embed_dim)
+            x_2s = x_2s + self.slot_embed.unsqueeze(1) + self.scale_embed
+            x = x_2s.reshape(B, S, K, self.embed_dim)
+        else:
+            x = x + self.slot_embed[:, :S, :, :]
         tokens = x.reshape(B, S * K, self.embed_dim)
 
         # 4. Build token-level padding mask (True = missing/dropped slot -> ignored by attention)
@@ -519,7 +552,7 @@ def build_model(
     print(
         f"[build_model] {cfg.BACKBONE_NAME} | raw_dim={embed_dim} -> proj_dim={model.embed_dim} | "
         f"trainable={trainable:,}/{total:,} ({100.0 * trainable / total:.2f}%) | "
-        f"{adapt_desc} | bigru={model.use_bigru} | multi_roi={model.use_multi_roi} | "
+        f"{adapt_desc} | dual_scale={model.use_dual_scale} | bigru={model.use_bigru} | "
         f"drop_path={drop_path} | contrastive={cfg.USE_CONTRASTIVE}"
     )
     return model, model.embed_dim

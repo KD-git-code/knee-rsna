@@ -44,25 +44,32 @@ def _apply_study_augmentations(
     volume_f32: np.ndarray,
     slot_mask: np.ndarray,
     cfg: CFG,
-) -> np.ndarray:
+    extra_volume_f32: np.ndarray | None = None,
+    extra_slot_mask: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray | None]:
     """Apply study-consistent spatial & intensity augmentations to `(S, K, H, W)` in [0, 1].
 
-    Every slice in a valid slot receives the *exact same* geometric transform so 2.5D
-    slice-to-slice correspondence and anatomical continuity across the volume are preserved.
+    When `extra_volume_f32` (e.g. 110mm zoomed ROI scale) is provided, the EXACT same
+    random 3D mirror, affine matrix, and brightness/contrast jitter are applied to both
+    scales so they stay 100% geometrically synchronized.
     """
     S, K, H, W = volume_f32.shape
+    sag_idxs = [i for i, (plane, _) in enumerate(cfg.CANONICAL_SLOTS) if plane == "Sagittal"]
+    other_idxs = [i for i, (plane, _) in enumerate(cfg.CANONICAL_SLOTS) if plane != "Sagittal"]
 
-    # 1. 3D-accurate Left <-> Right knee mirror:
-    #    - Coronal & Axial slots (indices 2..5): flip width horizontally (medial <-> lateral)
-    #    - Sagittal slots (indices 0..1): reverse slice order along K (medial <-> lateral, keeps patella anterior!)
+    # 1. 3D-accurate Left <-> Right knee mirror
     if random.random() < cfg.AUG_HFLIP_P:
         volume_f32 = volume_f32.copy()
-        sag_idxs = [i for i, (plane, _) in enumerate(cfg.CANONICAL_SLOTS) if plane == "Sagittal"]
-        other_idxs = [i for i, (plane, _) in enumerate(cfg.CANONICAL_SLOTS) if plane != "Sagittal"]
         if sag_idxs:
             volume_f32[sag_idxs] = volume_f32[sag_idxs, ::-1, :, :]
         if other_idxs:
             volume_f32[other_idxs] = volume_f32[other_idxs, :, :, ::-1]
+        if extra_volume_f32 is not None:
+            extra_volume_f32 = extra_volume_f32.copy()
+            if sag_idxs:
+                extra_volume_f32[sag_idxs] = extra_volume_f32[sag_idxs, ::-1, :, :]
+            if other_idxs:
+                extra_volume_f32[other_idxs] = extra_volume_f32[other_idxs, :, :, ::-1]
 
     # 2. Study-consistent mild affine (rotation + shift + scale)
     if random.random() < cfg.AUG_AFFINE_P:
@@ -76,28 +83,30 @@ def _apply_study_augmentations(
         mat[1, 2] += ty
 
         for s in range(S):
-            if slot_mask[s] == 0:
-                continue
-            for k in range(K):
-                volume_f32[s, k] = cv2.warpAffine(
-                    volume_f32[s, k],
-                    mat,
-                    (W, H),
-                    flags=cv2.INTER_LINEAR,
-                    borderMode=cv2.BORDER_CONSTANT,
-                    borderValue=0.0,
-                )
+            if slot_mask[s] != 0:
+                for k in range(K):
+                    volume_f32[s, k] = cv2.warpAffine(
+                        volume_f32[s, k], mat, (W, H),
+                        flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0,
+                    )
+            if extra_volume_f32 is not None and extra_slot_mask is not None and extra_slot_mask[s] != 0:
+                for k in range(K):
+                    extra_volume_f32[s, k] = cv2.warpAffine(
+                        extra_volume_f32[s, k], mat, (W, H),
+                        flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0,
+                    )
 
     # 3. Mild study-consistent brightness/contrast jitter (MRI scanner gain variation)
     if random.random() < cfg.AUG_JITTER_P:
         alpha = 1.0 + random.uniform(-cfg.AUG_BRIGHTNESS_CONTRAST, cfg.AUG_BRIGHTNESS_CONTRAST)
         beta = random.uniform(-cfg.AUG_BRIGHTNESS_CONTRAST, cfg.AUG_BRIGHTNESS_CONTRAST)
         for s in range(S):
-            if slot_mask[s] == 0:
-                continue
-            volume_f32[s] = np.clip(volume_f32[s] * alpha + beta, 0.0, 1.0)
+            if slot_mask[s] != 0:
+                volume_f32[s] = np.clip(volume_f32[s] * alpha + beta, 0.0, 1.0)
+            if extra_volume_f32 is not None and extra_slot_mask is not None and extra_slot_mask[s] != 0:
+                extra_volume_f32[s] = np.clip(extra_volume_f32[s] * alpha + beta, 0.0, 1.0)
 
-    return volume_f32
+    return volume_f32, extra_volume_f32
 
 
 def _assemble_25d_triplets(
@@ -147,9 +156,12 @@ class CachedKneeMRIDataset(Dataset):
         cfg: CFG,
         mode: str = "train",
         text_embeddings: dict[str, torch.Tensor] | None = None,
+        roi110_volumes_dir: Path | None = None,
     ) -> None:
         self.study_ids = list(study_ids)
         self.volumes_dir = Path(volumes_dir)
+        self.roi110_volumes_dir = Path(roi110_volumes_dir) if roi110_volumes_dir is not None else None
+        self.use_dual_scale = bool(getattr(cfg, "USE_DUAL_SCALE", False) and self.roi110_volumes_dir is not None)
         self.cfg = cfg
         self.mode = mode
         self.is_train = mode == "train"
@@ -184,15 +196,16 @@ class CachedKneeMRIDataset(Dataset):
     def __len__(self) -> int:
         return len(self.study_ids)
 
-    def _load_volume(self, study_id: str) -> tuple[np.ndarray, np.ndarray]:
+    def _load_volume(self, study_id: str, base_dir: Path | None = None) -> tuple[np.ndarray, np.ndarray]:
         """Load `(6, K, H, W)` uint8 volume and `(6,)` slot_mask from `.npy` mmap or `.npz`."""
-        npy_vol = self.volumes_dir / f"{study_id}_vol.npy"
+        vdir = base_dir or self.volumes_dir
+        npy_vol = vdir / f"{study_id}_vol.npy"
         if npy_vol.exists():
             vol = np.load(npy_vol, mmap_mode="r")
-            mask = np.load(self.volumes_dir / f"{study_id}_mask.npy")
+            mask = np.load(vdir / f"{study_id}_mask.npy")
             return np.array(vol, dtype=np.uint8), mask.astype(np.float32)
 
-        npz_path = self.volumes_dir / f"{study_id}.npz"
+        npz_path = vdir / f"{study_id}.npz"
         with np.load(npz_path) as data:
             vol = data["volume"]
             mask = data["slot_mask"].astype(np.float32)
@@ -200,15 +213,28 @@ class CachedKneeMRIDataset(Dataset):
 
     def __getitem__(self, idx: int) -> dict[str, Any]:
         study_id = self.study_ids[idx]
-        vol_u8, slot_mask = self._load_volume(study_id)
+        vol_u8, slot_mask = self._load_volume(study_id, self.volumes_dir)
         vol_u8 = _subsample_slices(vol_u8, self.cfg.K_SLICES)
-
-        # uint8 [0, 255] -> float32 [0, 1]
         vol_f32 = vol_u8.astype(np.float32) * (1.0 / 255.0)
-        if self.is_train:
-            vol_f32 = _apply_study_augmentations(vol_f32, slot_mask, self.cfg)
 
-        images = _assemble_25d_triplets(vol_f32, slot_mask, self._mean, self._std)
+        if self.use_dual_scale and self.roi110_volumes_dir is not None:
+            roi_u8, roi_mask = self._load_volume(study_id, self.roi110_volumes_dir)
+            roi_u8 = _subsample_slices(roi_u8, self.cfg.K_SLICES)
+            roi_f32 = roi_u8.astype(np.float32) * (1.0 / 255.0)
+
+            if self.is_train:
+                vol_f32, roi_f32 = _apply_study_augmentations(
+                    vol_f32, slot_mask, self.cfg, extra_volume_f32=roi_f32, extra_slot_mask=roi_mask
+                )
+            imgs_global = _assemble_25d_triplets(vol_f32, slot_mask, self._mean, self._std)
+            imgs_roi = _assemble_25d_triplets(roi_f32, roi_mask, self._mean, self._std)
+            # Concatenate along slot axis -> (12, K, 3, H, W) and (12,)
+            images = np.concatenate([imgs_global, imgs_roi], axis=0)
+            slot_mask = np.concatenate([slot_mask, roi_mask], axis=0)
+        else:
+            if self.is_train:
+                vol_f32, _ = _apply_study_augmentations(vol_f32, slot_mask, self.cfg)
+            images = _assemble_25d_triplets(vol_f32, slot_mask, self._mean, self._std)
 
         item: dict[str, Any] = {
             "study_id": study_id,
@@ -241,16 +267,20 @@ def build_dataloaders(
     volumes_dir: Path,
     cfg: CFG,
     text_embeddings: dict[str, torch.Tensor] | None = None,
+    roi110_volumes_dir: Path | None = None,
 ) -> tuple[DataLoader, DataLoader, DataLoader]:
     """Build prefetched, pin-memory DataLoaders for train, gold_val, and weak_val."""
     train_ds = CachedKneeMRIDataset(
-        train_ids, unified_labels_df, volumes_dir, cfg, mode="train", text_embeddings=text_embeddings
+        train_ids, unified_labels_df, volumes_dir, cfg, mode="train",
+        text_embeddings=text_embeddings, roi110_volumes_dir=roi110_volumes_dir,
     )
     gold_val_ds = CachedKneeMRIDataset(
-        gold_val_ids, unified_labels_df, volumes_dir, cfg, mode="val"
+        gold_val_ids, unified_labels_df, volumes_dir, cfg, mode="val",
+        roi110_volumes_dir=roi110_volumes_dir,
     )
     weak_val_ds = CachedKneeMRIDataset(
-        weak_val_ids, unified_labels_df, volumes_dir, cfg, mode="val"
+        weak_val_ids, unified_labels_df, volumes_dir, cfg, mode="val",
+        roi110_volumes_dir=roi110_volumes_dir,
     )
 
     nw = cfg.NUM_WORKERS

@@ -244,8 +244,11 @@ class CompositeLoss(nn.Module):
         outputs: dict[str, torch.Tensor],
         batch: dict[str, torch.Tensor],
         text_proj: torch.Tensor | None = None,
+        tversky_scale: float = 1.0,
+        contra_scale: float = 1.0,
     ) -> tuple[torch.Tensor, dict[str, float], torch.Tensor]:
         loss_mode = getattr(self.cfg, "LOSS_MODE", "bce_tversky")
+        tversky_w = float(getattr(self.cfg, "TVERSKY_WEIGHT", 0.15)) * float(tversky_scale)
 
         if loss_mode == "asl_tversky":
             bce, per_label = asymmetric_focal_bce(
@@ -253,25 +256,25 @@ class CompositeLoss(nn.Module):
                 batch["targets"],
                 batch["label_mask"],
                 batch["label_weight"],
-                pos_weight=None,  # ASL gamma_neg handles imbalance; never stack pos_weight on top
+                pos_weight=None,
                 class_weights=self.class_weights,
                 gamma_neg=getattr(self.cfg, "ASL_GAMMA_NEG", 1.5),
                 gamma_pos=getattr(self.cfg, "ASL_GAMMA_POS", 0.0),
                 clip=getattr(self.cfg, "ASL_CLIP", 0.05),
             )
-            tversky = focal_tversky_loss(
-                outputs["logits"],
-                batch["targets"],
-                batch["label_mask"],
-                batch["label_weight"],
-                class_weights=self.class_weights,
-                alpha=getattr(self.cfg, "TVERSKY_ALPHA", 0.45),
-                beta=getattr(self.cfg, "TVERSKY_BETA", 0.55),
-                gamma=getattr(self.cfg, "TVERSKY_GAMMA", 0.75),
-            )
-            tversky_w = float(getattr(self.cfg, "TVERSKY_WEIGHT", 0.15))
-            total = bce + tversky_w * tversky
-            tversky_val = float(tversky.item())
+            if tversky_w > 0.0:
+                tversky = focal_tversky_loss(
+                    outputs["logits"], batch["targets"], batch["label_mask"], batch["label_weight"],
+                    class_weights=self.class_weights,
+                    alpha=getattr(self.cfg, "TVERSKY_ALPHA", 0.45),
+                    beta=getattr(self.cfg, "TVERSKY_BETA", 0.55),
+                    gamma=getattr(self.cfg, "TVERSKY_GAMMA", 0.75),
+                )
+                total = bce + tversky_w * tversky
+                tversky_val = float(tversky.item())
+            else:
+                total = bce
+                tversky_val = 0.0
         elif loss_mode == "bce_tversky":
             bce, per_label = masked_weighted_bce(
                 outputs["logits"],
@@ -281,19 +284,19 @@ class CompositeLoss(nn.Module):
                 pos_weight=self.pos_weight,
                 class_weights=self.class_weights,
             )
-            tversky = focal_tversky_loss(
-                outputs["logits"],
-                batch["targets"],
-                batch["label_mask"],
-                batch["label_weight"],
-                class_weights=self.class_weights,
-                alpha=getattr(self.cfg, "TVERSKY_ALPHA", 0.45),
-                beta=getattr(self.cfg, "TVERSKY_BETA", 0.55),
-                gamma=getattr(self.cfg, "TVERSKY_GAMMA", 0.75),
-            )
-            tversky_w = float(getattr(self.cfg, "TVERSKY_WEIGHT", 0.15))
-            total = bce + tversky_w * tversky
-            tversky_val = float(tversky.item())
+            if tversky_w > 0.0:
+                tversky = focal_tversky_loss(
+                    outputs["logits"], batch["targets"], batch["label_mask"], batch["label_weight"],
+                    class_weights=self.class_weights,
+                    alpha=getattr(self.cfg, "TVERSKY_ALPHA", 0.45),
+                    beta=getattr(self.cfg, "TVERSKY_BETA", 0.55),
+                    gamma=getattr(self.cfg, "TVERSKY_GAMMA", 0.75),
+                )
+                total = bce + tversky_w * tversky
+                tversky_val = float(tversky.item())
+            else:
+                total = bce
+                tversky_val = 0.0
         else:
             bce, per_label = masked_weighted_bce(
                 outputs["logits"],
@@ -310,10 +313,11 @@ class CompositeLoss(nn.Module):
         total = total + self.cfg.AUX_WEIGHT * aux
 
         contra_val = 0.0
-        if self.contrastive is not None and text_proj is not None and "img_proj" in outputs:
+        eff_contra_w = float(self.cfg.CONTRASTIVE_WEIGHT) * float(contra_scale)
+        if self.contrastive is not None and eff_contra_w > 0.0 and text_proj is not None and "img_proj" in outputs:
             valid = batch["has_text"]
             contra = self.contrastive(outputs["img_proj"], text_proj, valid)
-            total = total + self.cfg.CONTRASTIVE_WEIGHT * contra
+            total = total + eff_contra_w * contra
             contra_val = float(contra.item())
 
         parts = {

@@ -76,10 +76,31 @@ class TestKneeMRIDataset(Dataset):
         vol_f32 = vol_u8.astype(np.float32) * (1.0 / 255.0)
         images = _assemble_25d_triplets(vol_f32, slot_mask, self._mean, self._std)
 
+        if getattr(self.cfg, "USE_DUAL_SCALE", False):
+            roi_cfg = CFG(
+                K_CACHE=self.cfg.K_CACHE,
+                K_SLICES=self.cfg.K_SLICES,
+                TRIM_FRAC=self.cfg.TRIM_FRAC,
+                INPUT_SIZE=self.cfg.INPUT_SIZE,
+                TARGET_FOV_MM=110.0,
+            )
+            roi_u8, roi_mask, _ = extract_study_volume(
+                study_id=study_id,
+                study_routing_df=study_routing,
+                series_dir=self.series_dir,
+                cfg=roi_cfg,
+                k_slices=self.cfg.K_CACHE,
+            )
+            roi_u8 = _subsample_slices(roi_u8, self.cfg.K_SLICES)
+            roi_f32 = roi_u8.astype(np.float32) * (1.0 / 255.0)
+            imgs_roi = _assemble_25d_triplets(roi_f32, roi_mask, self._mean, self._std)
+            images = np.concatenate([images, imgs_roi], axis=0)
+            slot_mask = np.concatenate([slot_mask, roi_mask], axis=0)
+
         return {
             "study_id": study_id,
-            "images": torch.from_numpy(images),          # (6, K, 3, H, W)
-            "slot_mask": torch.from_numpy(slot_mask),    # (6,)
+            "images": torch.from_numpy(images),          # (6 or 12, K, 3, H, W)
+            "slot_mask": torch.from_numpy(slot_mask),    # (6 or 12,)
         }
 
 
@@ -115,14 +136,17 @@ def _cfg_from_checkpoint(ckpt_dict: dict[str, Any], base_cfg: CFG) -> CFG:
         "PROJ_DIM",
         "USE_BIGRU",
         "DROP_PATH_RATE",
+        "USE_DUAL_SCALE",
+        "SCALE_DROPOUT_P",
     )
     overrides = {k: saved[k] for k in model_keys if k in saved}
-    # Older checkpoints (02, 05, 07-v1) predated v3 bottleneck & BiGRU removal -> preserve exact architecture
+    # Older checkpoints (02, 05, 07-v1) predated v3 bottleneck, BiGRU removal & dual-scale -> preserve exact architecture
     overrides.setdefault("USE_MULTI_ROI", False)
     overrides.setdefault("USE_QUERY_SELF_ATTN", False)
     overrides.setdefault("PROJ_DIM", None)
     overrides.setdefault("USE_BIGRU", True)
     overrides.setdefault("DROP_PATH_RATE", 0.0)
+    overrides.setdefault("USE_DUAL_SCALE", False)
     return CFG(**overrides)
 
 
@@ -184,10 +208,12 @@ def predict_single_model(
             probs = torch.sigmoid(logits.float())
 
             if use_tta:
-                # 3D-accurate Left <-> Right knee mirror: flip Coronal/Axial width, reverse Sagittal slice order
+                # 3D-accurate Left <-> Right knee mirror for both single-scale (6) and dual-scale (12) slots
                 mirrored = images.clone()
-                mirrored[:, 0:2] = torch.flip(mirrored[:, 0:2], dims=[2])
-                mirrored[:, 2:6] = torch.flip(mirrored[:, 2:6], dims=[-1])
+                n_s = mirrored.shape[1]
+                for offset in (0, 6) if n_s == 12 else (0,):
+                    mirrored[:, offset : offset + 2] = torch.flip(mirrored[:, offset : offset + 2], dims=[2])
+                    mirrored[:, offset + 2 : offset + 6] = torch.flip(mirrored[:, offset + 2 : offset + 6], dims=[-1])
                 logits_flip = model(mirrored, slot_mask, slot_dropout_p=0.0)["logits"]
                 probs = 0.5 * (probs + torch.sigmoid(logits_flip.float()))
 

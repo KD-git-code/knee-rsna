@@ -171,6 +171,8 @@ class CFG:
     USE_EMA: bool = True
     EMA_DECAY: float = 0.995
     SLOT_DROPOUT_P: float = 0.25
+    USE_DUAL_SCALE: bool = False
+    SCALE_DROPOUT_P: float = 0.15
     AUX_WEIGHT: float = 0.15
     PROJ_DIM: int | None = 256  # bottleneck projection before Cross-Attention (keeps head <1M across ViT/ConvNeXt/ResNet50d)
     USE_BIGRU: bool = False  # disabled in v3 to avoid slice smearing
@@ -196,6 +198,8 @@ class CFG:
     TVERSKY_ALPHA: float = 0.45
     TVERSKY_BETA: float = 0.55
     TVERSKY_GAMMA: float = 0.75
+    TVERSKY_WARMUP_EPOCHS: int = 3  # pure BCE for Epochs 1-3 while head & CNN settle
+    TVERSKY_RAMP_EPOCHS: int = 3    # linear ramp 0 -> 1 over Epochs 4-6
     NUM_WORKERS: int = 2
     PREFETCH_FACTOR: int = 2
     PIN_MEMORY: bool = True
@@ -216,6 +220,7 @@ class CFG:
     USE_CONTRASTIVE: bool = False
     CONTRASTIVE_WEIGHT: float = 0.1
     CONTRASTIVE_QUEUE_SIZE: int = 128
+    CONTRASTIVE_WARMUP_EPOCHS: int = 1  # 0 during Epoch 1 head warmup, full from Epoch 2+
     TEXT_EMBED_DIM: int = 1024  # e.g. BGE-M3 / Qwen3-Embedding when toggled on
 
     def __post_init__(self) -> None:
@@ -307,6 +312,13 @@ class CFG:
                 )
             else:
                 self.TEXT_EMBED_PATH = self.CACHE_DIR / "report_embeddings_bge_m3.pt"
+
+    @property
+    def active_slot_names(self) -> list[str]:
+        """Return slot names for the active scale configuration (6 single-scale or 12 dual-scale)."""
+        if self.USE_DUAL_SCALE:
+            return [f"180_{s}" for s in self.SLOT_NAMES] + [f"110_{s}" for s in self.SLOT_NAMES]
+        return list(self.SLOT_NAMES)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize configuration to a plain dict for W&B logging."""
