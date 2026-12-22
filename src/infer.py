@@ -25,7 +25,7 @@ from torch.utils.data import DataLoader, Dataset
 from tqdm.auto import tqdm
 
 from src.config import CFG
-from src.dataset import _assemble_25d_triplets, _subsample_slices
+from src.dataset import _assemble_slice_channels, _subsample_slices
 from src.model import build_model
 from src.preprocess import build_series_routing_table, extract_study_volume
 from src.train import ModelEMA, load_checkpoint
@@ -65,6 +65,7 @@ class TestKneeMRIDataset(Dataset):
         study_id = self.study_ids[idx]
         study_routing = self._routing_by_study.get(study_id, self._empty_routing)
 
+        channel_mode = getattr(self.cfg, "INPUT_CHANNEL_MODE", "gray3")
         vol_u8, slot_mask, _ = extract_study_volume(
             study_id=study_id,
             study_routing_df=study_routing,
@@ -74,7 +75,7 @@ class TestKneeMRIDataset(Dataset):
         )
         vol_u8 = _subsample_slices(vol_u8, self.cfg.K_SLICES)
         vol_f32 = vol_u8.astype(np.float32) * (1.0 / 255.0)
-        images = _assemble_25d_triplets(vol_f32, slot_mask, self._mean, self._std)
+        images = _assemble_slice_channels(vol_f32, slot_mask, self._mean, self._std, channel_mode)
 
         if getattr(self.cfg, "USE_DUAL_SCALE", False):
             roi_cfg = CFG(
@@ -93,7 +94,7 @@ class TestKneeMRIDataset(Dataset):
             )
             roi_u8 = _subsample_slices(roi_u8, self.cfg.K_SLICES)
             roi_f32 = roi_u8.astype(np.float32) * (1.0 / 255.0)
-            imgs_roi = _assemble_25d_triplets(roi_f32, roi_mask, self._mean, self._std)
+            imgs_roi = _assemble_slice_channels(roi_f32, roi_mask, self._mean, self._std, channel_mode)
             images = np.concatenate([images, imgs_roi], axis=0)
             slot_mask = np.concatenate([slot_mask, roi_mask], axis=0)
 
@@ -138,15 +139,20 @@ def _cfg_from_checkpoint(ckpt_dict: dict[str, Any], base_cfg: CFG) -> CFG:
         "DROP_PATH_RATE",
         "USE_DUAL_SCALE",
         "SCALE_DROPOUT_P",
+        "POOL_MODE",
+        "SLOT_DIM",
+        "INPUT_CHANNEL_MODE",
     )
     overrides = {k: saved[k] for k in model_keys if k in saved}
-    # Older checkpoints (02, 05, 07-v1) predated v3 bottleneck, BiGRU removal & dual-scale -> preserve exact architecture
+    # Older checkpoints (02, 05, 07-v1/v3) predated v4 slot_concat & gray3 -> preserve exact architecture
     overrides.setdefault("USE_MULTI_ROI", False)
     overrides.setdefault("USE_QUERY_SELF_ATTN", False)
     overrides.setdefault("PROJ_DIM", None)
     overrides.setdefault("USE_BIGRU", True)
     overrides.setdefault("DROP_PATH_RATE", 0.0)
     overrides.setdefault("USE_DUAL_SCALE", False)
+    overrides.setdefault("POOL_MODE", "cross_attn")
+    overrides.setdefault("INPUT_CHANNEL_MODE", "triplet")
     return CFG(**overrides)
 
 
@@ -166,15 +172,18 @@ def load_inference_model(
     ema = ModelEMA(model, decay=cfg.EMA_DECAY) if (use_ema and raw_ckpt.get("ema_state_dict") is not None) else None
     load_checkpoint(ckpt_path, model, device=device, ema=ema)
 
-    # Permanently copy EMA shadow weights into `model` for clean inference
+    # Permanently copy EMA shadow weights AND EMA buffers (BatchNorm running stats) into `model`
     if ema is not None:
         with torch.no_grad():
             for name, p in model.named_parameters():
                 if name in ema.shadow:
                     p.data.copy_(ema.shadow[name].to(dtype=p.dtype, device=p.device))
-        print(f"[infer] Loaded {ckpt_path.name} ({cfg.BACKBONE_NAME}) with EMA weights applied")
+            for name, b in model.named_buffers():
+                if name in ema.buffers:
+                    b.data.copy_(ema.buffers[name].to(dtype=b.dtype, device=b.device))
+        print(f"[infer] Loaded {ckpt_path.name} ({cfg.BACKBONE_NAME}, pool={cfg.POOL_MODE}) with EMA weights+buffers applied")
     else:
-        print(f"[infer] Loaded {ckpt_path.name} ({cfg.BACKBONE_NAME}) with raw model weights")
+        print(f"[infer] Loaded {ckpt_path.name} ({cfg.BACKBONE_NAME}, pool={cfg.POOL_MODE}) with raw model weights")
 
     model.eval()
     return model, cfg

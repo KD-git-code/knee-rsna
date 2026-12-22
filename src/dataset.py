@@ -109,35 +109,48 @@ def _apply_study_augmentations(
     return volume_f32, extra_volume_f32
 
 
+def _assemble_slice_channels(
+    volume_f32: np.ndarray,
+    slot_mask: np.ndarray,
+    mean: np.ndarray,
+    std: np.ndarray,
+    channel_mode: str = "gray3",
+) -> np.ndarray:
+    """Convert `(S, K, H, W)` in [0, 1] -> ImageNet-normalized `(S, K, 3, H, W)`.
+
+    channel_mode:
+      - `"gray3"` (default v4): replicates `[center, center, center]` so all 3 RGB channels
+        are 100% pixel-aligned. Eliminates the 15-40 mm cross-slice ghosting bug that hurt
+        ImageNet CNN stems (`ResNet50d`, `ConvNeXt`) when `K` slices are subsampled.
+      - `"triplet"` (legacy v2/v3 compatibility): stacks `[prev, center, next]` along K.
+    Missing slots (`slot_mask == 0`) remain strictly zeroed.
+    """
+    if channel_mode == "triplet":
+        K = volume_f32.shape[1]
+        prev_idx = np.clip(np.arange(K) - 1, 0, K - 1)
+        next_idx = np.clip(np.arange(K) + 1, 0, K - 1)
+        stacked = np.stack(
+            [volume_f32[:, prev_idx], volume_f32, volume_f32[:, next_idx]],
+            axis=2,
+        )
+    else:
+        stacked = np.stack([volume_f32, volume_f32, volume_f32], axis=2)
+
+    stacked = (stacked - mean) / std
+    missing = slot_mask == 0
+    if np.any(missing):
+        stacked[missing] = 0.0
+    return stacked.astype(np.float32, copy=False)
+
+
+# Backward-compatible alias for any external callers
 def _assemble_25d_triplets(
     volume_f32: np.ndarray,
     slot_mask: np.ndarray,
     mean: np.ndarray,
     std: np.ndarray,
 ) -> np.ndarray:
-    """Convert `(S, K, H, W)` in [0, 1] -> ImageNet-normalized `(S, K, 3, H, W)` 2.5D triplets.
-
-    Channel 0 = previous slice `k-1` (clamped at 0)
-    Channel 1 = center slice   `k`
-    Channel 2 = next slice     `k+1` (clamped at K-1)
-    Missing slots (`slot_mask == 0`) remain all zeros.
-    """
-    S, K, H, W = volume_f32.shape
-    prev_idx = np.clip(np.arange(K) - 1, 0, K - 1)
-    next_idx = np.clip(np.arange(K) + 1, 0, K - 1)
-
-    # Stack along channel axis -> (S, K, 3, H, W)
-    triplets = np.stack(
-        [volume_f32[:, prev_idx], volume_f32, volume_f32[:, next_idx]],
-        axis=2,
-    )
-    triplets = (triplets - mean) / std
-
-    # Keep missing slots strictly zeroed (safety guard even though slot_mask masks them out)
-    missing = slot_mask == 0
-    if np.any(missing):
-        triplets[missing] = 0.0
-    return triplets.astype(np.float32, copy=False)
+    return _assemble_slice_channels(volume_f32, slot_mask, mean, std, channel_mode="triplet")
 
 
 class CachedKneeMRIDataset(Dataset):
@@ -217,6 +230,8 @@ class CachedKneeMRIDataset(Dataset):
         vol_u8 = _subsample_slices(vol_u8, self.cfg.K_SLICES)
         vol_f32 = vol_u8.astype(np.float32) * (1.0 / 255.0)
 
+        channel_mode = getattr(self.cfg, "INPUT_CHANNEL_MODE", "gray3")
+
         if self.use_dual_scale and self.roi110_volumes_dir is not None:
             roi_u8, roi_mask = self._load_volume(study_id, self.roi110_volumes_dir)
             roi_u8 = _subsample_slices(roi_u8, self.cfg.K_SLICES)
@@ -226,15 +241,15 @@ class CachedKneeMRIDataset(Dataset):
                 vol_f32, roi_f32 = _apply_study_augmentations(
                     vol_f32, slot_mask, self.cfg, extra_volume_f32=roi_f32, extra_slot_mask=roi_mask
                 )
-            imgs_global = _assemble_25d_triplets(vol_f32, slot_mask, self._mean, self._std)
-            imgs_roi = _assemble_25d_triplets(roi_f32, roi_mask, self._mean, self._std)
+            imgs_global = _assemble_slice_channels(vol_f32, slot_mask, self._mean, self._std, channel_mode)
+            imgs_roi = _assemble_slice_channels(roi_f32, roi_mask, self._mean, self._std, channel_mode)
             # Concatenate along slot axis -> (12, K, 3, H, W) and (12,)
             images = np.concatenate([imgs_global, imgs_roi], axis=0)
             slot_mask = np.concatenate([slot_mask, roi_mask], axis=0)
         else:
             if self.is_train:
                 vol_f32, _ = _apply_study_augmentations(vol_f32, slot_mask, self.cfg)
-            images = _assemble_25d_triplets(vol_f32, slot_mask, self._mean, self._std)
+            images = _assemble_slice_channels(vol_f32, slot_mask, self._mean, self._std, channel_mode)
 
         item: dict[str, Any] = {
             "study_id": study_id,

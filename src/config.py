@@ -140,6 +140,7 @@ class CFG:
     TRIM_FRAC: float = 0.10
     INPUT_SIZE: int = 224
     TARGET_FOV_MM: float = 180.0
+    INPUT_CHANNEL_MODE: str = "gray3"  # "gray3" (pixel-aligned [c,c,c] for CNNs) | "triplet" (legacy [prev,c,next])
     IMAGENET_MEAN: tuple[float, float, float] = (0.485, 0.456, 0.406)
     IMAGENET_STD: tuple[float, float, float] = (0.229, 0.224, 0.225)
 
@@ -154,13 +155,17 @@ class CFG:
     BACKBONE_MODE: str = "auto"  # "auto" uses LoRA for ViT and stage fine-tuning for CNNs
     CNN_UNFREEZE_STAGES: int = -1  # -1 = full CNN fine-tuning (guarded by drop_path, Epoch-1 freeze, grad_ckpt)
     DROP_PATH_RATE: float = 0.0
-    FREEZE_BACKBONE_EPOCHS: int = 1  # freeze backbone during Epoch 1 while random head settles
+    FREEZE_BACKBONE_EPOCHS: int = 0  # v4 uses smooth Step-0 Layer-Wise LR Decay (no sudden Epoch-2 unfreeze shock)
+    EARLY_BACKBONE_LR_MULT: float = 0.25  # early CNN stages (stem/layer1-2/stages0-1) run at 0.25x LORA_LR
+    POOL_MODE: str = "slot_concat"  # "slot_concat" (v4 Max+Gated-Attn per slot -> non-competing concat head) | "cross_attn" (legacy)
+    SLOT_DIM: int = 128  # per-slot pooled vector dim before concatenation
+    POS_WEIGHT_MODE: str = "none"  # "none" (clean calibrated BCE + prior head_bias, no 8x spikes) | "sqrt" | "full"
     LORA_R: int = 16
     LORA_ALPHA: int = 32
     LORA_DROPOUT: float = 0.1
     LORA_LR: float = 1e-4
     HEAD_LR: float = 1e-3
-    WEIGHT_DECAY: float = 0.02
+    WEIGHT_DECAY: float = 0.01
     EPOCHS: int = 15
     BATCH_SIZE: int = 4  # micro-batch per step on 1xT4 (clean VRAM with grad checkpointing off)
     GRAD_ACCUM_STEPS: int = 2  # effective batch = 8
@@ -170,9 +175,9 @@ class CFG:
     GRAD_CLIP_NORM: float = 1.0
     USE_EMA: bool = True
     EMA_DECAY: float = 0.995
-    SLOT_DROPOUT_P: float = 0.25
+    SLOT_DROPOUT_P: float = 0.15
     USE_DUAL_SCALE: bool = False
-    SCALE_DROPOUT_P: float = 0.15
+    SCALE_DROPOUT_P: float = 0.10
     AUX_WEIGHT: float = 0.15
     PROJ_DIM: int | None = 256  # bottleneck projection before Cross-Attention (keeps head <1M across ViT/ConvNeXt/ResNet50d)
     USE_BIGRU: bool = False  # disabled in v3 to avoid slice smearing
@@ -189,8 +194,8 @@ class CFG:
     )
     BIGRU_DROPOUT: float = 0.1
 
-    # Loss configuration: calibrated BCE + gentle Focal Tversky (no triple-counted imbalance)
-    LOSS_MODE: str = "bce_tversky"  # "bce_tversky" | "asl_tversky" | "bce"
+    # Loss configuration: proven calibrated BCE + Aux + optional Contrastive
+    LOSS_MODE: str = "bce"  # "bce" | "bce_tversky" | "asl_tversky"
     ASL_GAMMA_NEG: float = 1.5
     ASL_GAMMA_POS: float = 0.0
     ASL_CLIP: float = 0.05

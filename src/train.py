@@ -35,7 +35,11 @@ from src.losses import CompositeLoss
 # ---------------------------------------------------------------------------
 
 class ModelEMA:
-    """Exponential Moving Average over trainable parameters only (VRAM-friendly)."""
+    """Exponential Moving Average over trainable parameters AND floating-point buffers.
+
+    Tracking buffers (`BatchNorm2d.running_mean` & `running_var`) fixes the ResNet50d
+    eval mismatch where historical EMA conv weights were paired with live noisy BN stats.
+    """
 
     def __init__(self, model: nn.Module, decay: float = 0.995) -> None:
         self.decay = decay
@@ -44,6 +48,11 @@ class ModelEMA:
             for name, p in model.named_parameters()
             if p.requires_grad
         }
+        self.buffers: dict[str, torch.Tensor] = {
+            name: b.detach().float().clone()
+            for name, b in model.named_buffers()
+            if b.is_floating_point()
+        }
 
     @torch.no_grad()
     def update(self, model: nn.Module) -> None:
@@ -51,43 +60,79 @@ class ModelEMA:
         for name, p in model.named_parameters():
             if p.requires_grad and name in self.shadow:
                 self.shadow[name].mul_(d).add_(p.detach().float(), alpha=1.0 - d)
+        for name, b in model.named_buffers():
+            if name in self.buffers and b.is_floating_point():
+                self.buffers[name].mul_(d).add_(b.detach().float(), alpha=1.0 - d)
 
     @contextlib.contextmanager
     def apply_to(self, model: nn.Module):
-        """Temporarily swap EMA weights into `model` for evaluation, then restore."""
-        backup: dict[str, torch.Tensor] = {}
+        """Temporarily swap EMA weights AND EMA buffers into `model` for evaluation, then restore."""
+        backup_params: dict[str, torch.Tensor] = {}
+        backup_buffers: dict[str, torch.Tensor] = {}
         with torch.no_grad():
             for name, p in model.named_parameters():
                 if name in self.shadow:
-                    backup[name] = p.detach().clone()
+                    backup_params[name] = p.detach().clone()
                     p.data.copy_(self.shadow[name].to(dtype=p.dtype, device=p.device))
+            for name, b in model.named_buffers():
+                if name in self.buffers:
+                    backup_buffers[name] = b.detach().clone()
+                    b.data.copy_(self.buffers[name].to(dtype=b.dtype, device=b.device))
         try:
             yield model
         finally:
             with torch.no_grad():
                 for name, p in model.named_parameters():
-                    if name in backup:
-                        p.data.copy_(backup[name])
+                    if name in backup_params:
+                        p.data.copy_(backup_params[name])
+                for name, b in model.named_buffers():
+                    if name in backup_buffers:
+                        b.data.copy_(backup_buffers[name])
 
     def state_dict(self) -> dict[str, Any]:
-        return {"decay": self.decay, "shadow": {k: v.cpu() for k, v in self.shadow.items()}}
+        return {
+            "decay": self.decay,
+            "shadow": {k: v.cpu() for k, v in self.shadow.items()},
+            "buffers": {k: v.cpu() for k, v in self.buffers.items()},
+        }
 
     def load_state_dict(self, state: dict[str, Any], device: torch.device | str) -> None:
         self.decay = float(state.get("decay", self.decay))
         for k, v in state.get("shadow", {}).items():
             if k in self.shadow:
                 self.shadow[k] = v.to(device=device, dtype=torch.float32)
+        for k, v in state.get("buffers", {}).items():
+            if k in self.buffers:
+                self.buffers[k] = v.to(device=device, dtype=torch.float32)
 
 
 # ---------------------------------------------------------------------------
-# 2. Optimizer & Warmup-Cosine Scheduler
+# 2. Optimizer (3-Tier Layer-Wise LR Decay) & Warmup-Cosine Scheduler
 # ---------------------------------------------------------------------------
+
+_EARLY_CNN_PREFIXES = (
+    "backbone.stem.",
+    "backbone.conv1.",
+    "backbone.bn1.",
+    "backbone.stages.0.",
+    "backbone.stages.1.",
+    "backbone.layer1.",
+    "backbone.layer2.",
+)
+
 
 def build_optimizer(model: nn.Module, cfg: CFG) -> torch.optim.AdamW:
-    """Differential-LR AdamW (backbone/LoRA vs head) with zero weight decay on norms/biases/embeddings."""
+    """3-tier Layer-Wise LR AdamW: early CNN stages < deep CNN/LoRA < head.
+
+    Prevents jolting pretrained low-level filters without needing a sudden Epoch-2 unfreeze.
+    """
     no_decay_keys = ("bias", "norm", "bn", "embed", "queries", "gamma")
+    early_mult = float(getattr(cfg, "EARLY_BACKBONE_LR_MULT", 0.25))
+    early_lr = cfg.LORA_LR * early_mult
 
     groups: dict[tuple[str, bool], list[nn.Parameter]] = {
+        ("early_backbone", True): [],
+        ("early_backbone", False): [],
         ("backbone", True): [],
         ("backbone", False): [],
         ("head", True): [],
@@ -96,11 +141,16 @@ def build_optimizer(model: nn.Module, cfg: CFG) -> torch.optim.AdamW:
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        is_backbone = name.startswith("backbone.")
+        if name.startswith("backbone."):
+            tier = "early_backbone" if (name.startswith(_EARLY_CNN_PREFIXES) and "lora" not in name) else "backbone"
+        else:
+            tier = "head"
         use_decay = (p.ndim >= 2) and (not any(k in name.lower() for k in no_decay_keys))
-        groups[("backbone" if is_backbone else "head", use_decay)].append(p)
+        groups[(tier, use_decay)].append(p)
 
     param_groups = [
+        {"params": groups[("early_backbone", True)], "lr": early_lr, "weight_decay": cfg.WEIGHT_DECAY, "name": "early_backbone_decay"},
+        {"params": groups[("early_backbone", False)], "lr": early_lr, "weight_decay": 0.0, "name": "early_backbone_nodecay"},
         {"params": groups[("backbone", True)], "lr": cfg.LORA_LR, "weight_decay": cfg.WEIGHT_DECAY, "name": "backbone_decay"},
         {"params": groups[("backbone", False)], "lr": cfg.LORA_LR, "weight_decay": 0.0, "name": "backbone_nodecay"},
         {"params": groups[("head", True)], "lr": cfg.HEAD_LR, "weight_decay": cfg.WEIGHT_DECAY, "name": "head_decay"},
@@ -219,8 +269,25 @@ def train_fold(
     else:
         exec_model = raw_model
 
-    proj_dim = min(256, raw_model.embed_dim)
-    criterion = CompositeLoss(cfg=cfg, pos_weight=pos_weight.to(device), proj_dim=proj_dim).to(device)
+    # Configure pos_weight according to POS_WEIGHT_MODE ("none" | "sqrt" | "full")
+    # Default "none" + prior-initialized head bias keeps BCE calibrated (~0.40) without 8x micro-batch spikes
+    pw_mode = getattr(cfg, "POS_WEIGHT_MODE", "none")
+    if pw_mode == "none":
+        eff_pos_weight = None
+    elif pw_mode == "sqrt":
+        eff_pos_weight = torch.sqrt(pos_weight.float()).clamp(min=1.0, max=2.5).to(device)
+    else:
+        eff_pos_weight = pos_weight.to(device)
+
+    # Prior-initialize classifier head_bias from effective training prevalence (if fresh run)
+    if resume_path is None and hasattr(raw_model, "init_head_bias_from_prevalence"):
+        # Recover prevalence p from pos_weight = (1 - p) / p => p = 1 / (1 + pos_weight)
+        est_prev = 1.0 / (1.0 + pos_weight.float().clamp(min=0.1))
+        raw_model.init_head_bias_from_prevalence(est_prev)
+
+    study_dim = getattr(raw_model, "study_dim", raw_model.embed_dim)
+    proj_dim = min(256, study_dim)
+    criterion = CompositeLoss(cfg=cfg, pos_weight=eff_pos_weight, proj_dim=proj_dim).to(device)
     optimizer = build_optimizer(raw_model, cfg)
 
     steps_per_epoch = math.ceil(len(train_loader) / cfg.GRAD_ACCUM_STEPS)
@@ -293,6 +360,9 @@ def train_fold(
 
         trainable_params = [p for p in raw_model.parameters() if p.requires_grad]
         exec_model.train()
+        # Keep BatchNorm running stats frozen whenever backbone weights are frozen!
+        if freeze_backbone_epochs > 0 and epoch < freeze_backbone_epochs:
+            raw_model.backbone.eval()
         optimizer.zero_grad(set_to_none=True)
 
         epoch_losses: list[float] = []
@@ -362,6 +432,10 @@ def train_fold(
             epoch_per_label.append(per_label.cpu().numpy())
 
             if is_step_boundary and wb_run is not None:
+                lr_by_name = {g.get("name", f"g{i}"): g["lr"] for i, g in enumerate(optimizer.param_groups)}
+                lr_early = lr_by_name.get("early_backbone_decay", lr_by_name.get("early_backbone_nodecay", 0.0))
+                lr_bb = lr_by_name.get("backbone_decay", lr_by_name.get("backbone_nodecay", lr_early))
+                lr_hd = lr_by_name.get("head_decay", lr_by_name.get("head_nodecay", optimizer.param_groups[-1]["lr"]))
                 wb_run.log(
                     {
                         "train/step_loss": parts["total"],
@@ -369,8 +443,9 @@ def train_fold(
                         "train/tversky": parts.get("tversky", 0.0),
                         "train/aux": parts["aux"],
                         "train/contrastive": parts["contrastive"],
-                        "train/lr_lora": optimizer.param_groups[0]["lr"],
-                        "train/lr_head": optimizer.param_groups[-1]["lr"],
+                        "train/lr_early": lr_early,
+                        "train/lr_lora": lr_bb,
+                        "train/lr_head": lr_hd,
                         "step": global_step,
                     }
                 )

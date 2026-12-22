@@ -215,6 +215,146 @@ class ClasswiseDropout(nn.Module):
 
 
 # ---------------------------------------------------------------------------
+# 3b. Hierarchical Per-Slot Pooling (Max + Gated Attention) + Concatenated Slot Fusion
+# ---------------------------------------------------------------------------
+
+class SlotMaxAttnPool(nn.Module):
+    """Pools `K` slices within each slot via parallel Max + Gated-Attention (Ilse et al. 2018).
+
+    Why this beats flat 72-96 token Cross-Attention on CNNs:
+      - Max pooling routes sharp, undiluted gradients directly to the 1-2 slices showing a
+        focal tear (ACL, menisci, fracture) instead of diluting by 1/72.
+      - Gated Attention aggregates diffuse multi-slice findings (Effusion, Synovitis, OA).
+      - Pooling *per slot first* prevents high-contrast `Coronal_fs` from stealing softmax
+        mass and starving `Sagittal_std` / `Sagittal_fs`.
+    """
+
+    def __init__(self, in_dim: int, slot_dim: int = 128, attn_hidden: int = 128, dropout: float = 0.1) -> None:
+        super().__init__()
+        self.attn_v = nn.Linear(in_dim, attn_hidden)
+        self.attn_u = nn.Linear(in_dim, attn_hidden)
+        self.attn_w = nn.Linear(attn_hidden, 1)
+        self.fuse = nn.Sequential(
+            nn.LayerNorm(in_dim * 2),
+            nn.Linear(in_dim * 2, slot_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.LayerNorm(slot_dim),
+        )
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Pool `x: (B, S, K, D)` -> `slot_vecs: (B, S, slot_dim)` and `slice_weights: (B, S, K)`."""
+        # Sharp focal evidence: max across K slices per slot
+        max_pool = x.max(dim=2).values  # (B, S, D)
+
+        # Diffuse multi-slice evidence: Ilse et al. gated attention across K slices per slot
+        a = torch.tanh(self.attn_v(x)) * torch.sigmoid(self.attn_u(x))
+        scores = self.attn_w(a).squeeze(-1)  # (B, S, K)
+        slice_weights = F.softmax(scores, dim=-1)  # (B, S, K)
+        attn_pool = (slice_weights.unsqueeze(-1) * x).sum(dim=2)  # (B, S, D)
+
+        slot_vecs = self.fuse(torch.cat([max_pool, attn_pool], dim=-1))  # (B, S, slot_dim)
+        return slot_vecs, slice_weights
+
+
+class SlotConcatClassifier(nn.Module):
+    """Non-competing per-label classification over concatenated `(S, slot_dim)` slot vectors.
+
+    Every present MRI plane (`Sagittal_std`, `Coronal_fs`, etc., at both 180mm and 110mm)
+    receives 100% direct gradient flow — no cross-slot softmax competition:
+      1. Missing/dropped slots are replaced by learned `missing_slot_embed` tokens.
+      2. Each finding applies a non-competing **sigmoid** slot gate (`[0, 1]` per slot,
+         so e.g. ACL can simultaneously use `110_Sagittal_std` AND `110_Coronal_fs`).
+      3. Concatenated gated slot features feed a compact independent linear classifier per
+         finding PLUS a small shared cross-slot context residual for multi-plane interactions.
+    """
+
+    def __init__(
+        self,
+        n_total_slots: int,
+        slot_dim: int,
+        n_labels: int,
+        head_drop: nn.Module,
+        dropout: float = 0.2,
+    ) -> None:
+        super().__init__()
+        self.n_total_slots = n_total_slots
+        self.slot_dim = slot_dim
+        self.n_labels = n_labels
+        self.concat_dim = n_total_slots * slot_dim
+
+        # Learned replacement token when an MRI slot is missing or dropped during training
+        self.missing_slot_embed = nn.Parameter(torch.randn(1, n_total_slots, slot_dim) * 0.02)
+
+        # Non-competing sigmoid slot gate per finding: (B, S, slot_dim) -> (B, S, L) -> (B, L, S)
+        self.slot_gate_proj = nn.Linear(slot_dim, n_labels)
+        # Initialize gate bias slightly positive (+0.5 -> sigmoid ~0.62) so all planes start active
+        nn.init.zeros_(self.slot_gate_proj.weight)
+        nn.init.constant_(self.slot_gate_proj.bias, 0.5)
+
+        # Compact shared cross-slot mixer captures multi-plane interactions (e.g. ACL + Contusion)
+        self.cross_slot_mixer = nn.Sequential(
+            nn.LayerNorm(self.concat_dim),
+            nn.Linear(self.concat_dim, slot_dim * 2),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(slot_dim * 2, slot_dim),
+            nn.GELU(),
+        )
+        self.mixer_norm = nn.LayerNorm(slot_dim)
+
+        # Per-label independent linear classifier over [gated slot features (S*slot_dim) || mixer (slot_dim)]
+        self.per_label_dim = self.concat_dim + slot_dim
+        self.head_norm = nn.LayerNorm(self.per_label_dim)
+        self.head_drop = head_drop
+        self.head_weight = nn.Parameter(torch.randn(n_labels, self.per_label_dim) * 0.02)
+        self.head_bias = nn.Parameter(torch.zeros(n_labels))
+
+    def forward(
+        self,
+        slot_vecs: torch.Tensor,
+        eff_slot_mask: torch.Tensor,
+        slice_weights: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Classify from `(B, S, slot_dim)` slot vectors.
+
+        Returns:
+          - `logits`: `(B, L)`
+          - `attn_weights`: `(B, L, S, K)` interpretable per-label slot-gate x slice-attention map
+          - `study_embed`: `(B, slot_dim)` masked mean-pooled study representation
+        """
+        B, S, D = slot_vecs.shape
+        valid = (eff_slot_mask > 0.5).unsqueeze(-1)  # (B, S, 1)
+
+        # Replace missing/dropped slots with learned missing-slot tokens
+        slots_filled = torch.where(valid, slot_vecs, self.missing_slot_embed[:, :S, :].expand(B, -1, -1))
+
+        # Non-competing sigmoid gate per finding & slot: (B, L, S)
+        raw_gates = torch.sigmoid(self.slot_gate_proj(slots_filled)).transpose(1, 2)  # (B, L, S)
+        # Zero gate on missing/dropped slots for clean interpretability & gradient masking
+        slot_gates = raw_gates * eff_slot_mask.unsqueeze(1)  # (B, L, S)
+
+        # Shared cross-slot nonlinear context: (B, slot_dim)
+        flat_slots = slots_filled.reshape(B, S * D)
+        cross_ctx = self.mixer_norm(self.cross_slot_mixer(flat_slots))  # (B, D)
+
+        # Per-label gated concatenated slot features: (B, L, S*D)
+        gated_slots = (slots_filled.unsqueeze(1) * slot_gates.unsqueeze(-1)).reshape(B, self.n_labels, S * D)
+        per_label_feats = torch.cat([gated_slots, cross_ctx.unsqueeze(1).expand(B, self.n_labels, D)], dim=-1)
+        per_label_feats = self.head_drop(self.head_norm(per_label_feats))
+
+        logits = torch.einsum("bld,ld->bl", per_label_feats, self.head_weight) + self.head_bias
+
+        # Interpretable (B, L, S, K) map: sum over K equals `slot_gates` (in [0, 1] per present slot)
+        attn_weights = slot_gates.unsqueeze(-1) * slice_weights.unsqueeze(1)  # (B, L, S, K)
+
+        # Study-level embedding for soft aux head & optional contrastive branch
+        valid_f = eff_slot_mask.unsqueeze(-1)
+        study_embed = (slot_vecs * valid_f).sum(dim=1) / valid_f.sum(dim=1).clamp(min=1.0)
+        return logits, attn_weights, study_embed
+
+
+# ---------------------------------------------------------------------------
 # 4. Main v2 Knee MRI Model
 # ---------------------------------------------------------------------------
 
@@ -233,6 +373,8 @@ class KneeMRIModelV2(nn.Module):
         self.use_bigru = getattr(cfg, "USE_BIGRU", False)
         self.use_dual_scale = getattr(cfg, "USE_DUAL_SCALE", False)
         self.scale_dropout_p = float(getattr(cfg, "SCALE_DROPOUT_P", 0.15))
+        self.pool_mode = getattr(cfg, "POOL_MODE", "slot_concat")  # "slot_concat" (v4) | "cross_attn" (legacy v2/v3)
+        self.n_total_slots = self.n_slots * (2 if self.use_dual_scale else 1)
 
         # Bottleneck projection (`PROJ_DIM = 256` keeps head <1M params across DINOv3/ConvNeXt/ResNet50d)
         proj_dim_cfg = getattr(cfg, "PROJ_DIM", None)
@@ -280,39 +422,67 @@ class KneeMRIModelV2(nn.Module):
             self.gru_norm = None
             self.gru_drop = None
 
-        # 12 learned label queries (one per RSNA finding) + cross-attention over all 6*K tokens
-        self.label_queries = nn.Parameter(torch.randn(1, self.n_labels, self.embed_dim) * 0.02)
-        self.label_cross_attn = LabelCrossAttentionBlock(
-            embed_dim=self.embed_dim,
-            num_heads=cfg.NUM_ATTN_HEADS,
-            dropout=cfg.HEAD_DROPOUT,
-            use_self_attn=getattr(cfg, "USE_QUERY_SELF_ATTN", False),
-        )
-
-        # Independent linear classifier per finding: (L, D) weight + (L,) bias
-        self.head_norm = nn.LayerNorm(self.embed_dim)
+        # Classifier dropout (per-class EDA priors or scalar fallback)
         class_drop_cfg = getattr(cfg, "CLASS_HEAD_DROPOUT", None)
         if isinstance(class_drop_cfg, dict) and len(class_drop_cfg) == self.n_labels:
             drop_list = [float(class_drop_cfg[lbl]) for lbl in cfg.LABEL_COLS]
-            self.head_drop: nn.Module = ClasswiseDropout(drop_list)
+            head_drop_mod: nn.Module = ClasswiseDropout(drop_list)
         else:
-            self.head_drop = nn.Dropout(cfg.HEAD_DROPOUT)
-        self.head_weight = nn.Parameter(torch.randn(self.n_labels, self.embed_dim) * 0.02)
-        self.head_bias = nn.Parameter(torch.zeros(self.n_labels))
+            head_drop_mod = nn.Dropout(cfg.HEAD_DROPOUT)
+
+        if self.pool_mode == "slot_concat":
+            # v4 Hierarchical Per-Slot Pooling (Max + Gated-Attn per slot -> Concatenated non-competing head)
+            slot_dim = int(getattr(cfg, "SLOT_DIM", 128))
+            self.slot_pool_v4: nn.Module | None = SlotMaxAttnPool(
+                in_dim=self.embed_dim,
+                slot_dim=slot_dim,
+                attn_hidden=slot_dim,
+                dropout=cfg.BIGRU_DROPOUT,
+            )
+            self.slot_concat_head: nn.Module | None = SlotConcatClassifier(
+                n_total_slots=self.n_total_slots,
+                slot_dim=slot_dim,
+                n_labels=self.n_labels,
+                head_drop=head_drop_mod,
+                dropout=cfg.HEAD_DROPOUT,
+            )
+            self.label_queries = None
+            self.label_cross_attn = None
+            self.head_norm = None
+            self.head_drop = None
+            self.head_weight = None
+            self.head_bias = self.slot_concat_head.head_bias
+            study_dim = slot_dim
+        else:
+            # Legacy v2/v3 flat 12-Query Cross-Attention (kept for loading 02/05 checkpoints)
+            self.slot_pool_v4 = None
+            self.slot_concat_head = None
+            self.label_queries = nn.Parameter(torch.randn(1, self.n_labels, self.embed_dim) * 0.02)
+            self.label_cross_attn = LabelCrossAttentionBlock(
+                embed_dim=self.embed_dim,
+                num_heads=cfg.NUM_ATTN_HEADS,
+                dropout=cfg.HEAD_DROPOUT,
+                use_self_attn=getattr(cfg, "USE_QUERY_SELF_ATTN", False),
+            )
+            self.head_norm = nn.LayerNorm(self.embed_dim)
+            self.head_drop = head_drop_mod
+            self.head_weight = nn.Parameter(torch.randn(self.n_labels, self.embed_dim) * 0.02)
+            self.head_bias = nn.Parameter(torch.zeros(self.n_labels))
+            study_dim = self.embed_dim
 
         # Soft auxiliary "any abnormal finding" head (regularizes shared representation)
         self.aux_any_abnormal = nn.Sequential(
-            nn.LayerNorm(self.embed_dim),
+            nn.LayerNorm(study_dim),
             nn.Dropout(cfg.HEAD_DROPOUT),
-            nn.Linear(self.embed_dim, 1),
+            nn.Linear(study_dim, 1),
         )
 
         # Optional contrastive projection heads (only instantiated when toggled ON)
         if self.use_contrastive:
-            contra_dim = min(256, self.embed_dim)
+            contra_dim = min(256, study_dim)
             self.img_proj = nn.Sequential(
-                nn.LayerNorm(self.embed_dim),
-                nn.Linear(self.embed_dim, contra_dim),
+                nn.LayerNorm(study_dim),
+                nn.Linear(study_dim, contra_dim),
             )
             self.text_proj = nn.Sequential(
                 nn.LayerNorm(cfg.TEXT_EMBED_DIM),
@@ -321,6 +491,14 @@ class KneeMRIModelV2(nn.Module):
         else:
             self.img_proj = None
             self.text_proj = None
+        self.study_dim = study_dim
+
+    @torch.no_grad()
+    def init_head_bias_from_prevalence(self, prevalences: torch.Tensor) -> None:
+        """Initialize classifier biases to `log(p / (1 - p))` so Epoch 1 Step 0 starts calibrated."""
+        p = prevalences.float().clamp(min=1e-4, max=1.0 - 1e-4)
+        prior_logits = torch.log(p / (1.0 - p))
+        self.head_bias.data.copy_(prior_logits.to(device=self.head_bias.device, dtype=self.head_bias.dtype))
 
     def _extract_slice_vectors(self, flat_imgs: torch.Tensor) -> torch.Tensor:
         """Run backbone on `(N, 3, H, W)` -> `(N, D)`, optionally via Multi-ROI spatial pooling."""
@@ -427,33 +605,37 @@ class KneeMRIModelV2(nn.Module):
             x = x_2s.reshape(B, S, K, self.embed_dim)
         else:
             x = x + self.slot_embed[:, :S, :, :]
-        tokens = x.reshape(B, S * K, self.embed_dim)
 
-        # 4. Build token-level padding mask (True = missing/dropped slot -> ignored by attention)
         eff_slot_mask = self._apply_slot_dropout(slot_mask, slot_dropout_p)
-        token_valid = eff_slot_mask.unsqueeze(-1).expand(B, S, K).reshape(B, S * K) > 0.5
-        key_padding_mask = ~token_valid  # (B, S*K)
 
-        # 5. Per-label query cross-attention: 12 queries attend to all 72 (slot, slice) tokens
-        queries = self.label_queries.expand(B, -1, -1)
-        label_feats, attn_weights = self.label_cross_attn(
-            queries, tokens, key_padding_mask=key_padding_mask
-        )
+        if self.pool_mode == "slot_concat" and self.slot_pool_v4 is not None and self.slot_concat_head is not None:
+            # v4 Hierarchical Per-Slot Max+Gated-Attn -> Non-competing Concatenated Slot Classifier
+            slot_vecs, slice_weights = self.slot_pool_v4(x)  # (B, S, slot_dim), (B, S, K)
+            logits, attn_map, study_embed = self.slot_concat_head(slot_vecs, eff_slot_mask, slice_weights)
+        else:
+            # Legacy v2/v3 flat Cross-Attention over all S*K tokens
+            tokens = x.reshape(B, S * K, self.embed_dim)
+            token_valid = eff_slot_mask.unsqueeze(-1).expand(B, S, K).reshape(B, S * K) > 0.5
+            key_padding_mask = ~token_valid  # (B, S*K)
 
-        # 6. Independent per-label logits: einsum("bld,ld->bl")
-        lf = self.head_drop(self.head_norm(label_feats))
-        logits = torch.einsum("bld,ld->bl", lf, self.head_weight) + self.head_bias
+            queries = self.label_queries.expand(B, -1, -1)
+            label_feats, attn_weights = self.label_cross_attn(
+                queries, tokens, key_padding_mask=key_padding_mask
+            )
+            lf = self.head_drop(self.head_norm(label_feats))
+            logits = torch.einsum("bld,ld->bl", lf, self.head_weight) + self.head_bias
+            attn_map = attn_weights.reshape(B, self.n_labels, S, K)
 
-        # 7. Masked mean-pooled study embedding (for soft aux head + optional contrastive branch)
-        valid_f = token_valid.unsqueeze(-1).to(tokens.dtype)
-        study_embed = (tokens * valid_f).sum(dim=1) / valid_f.sum(dim=1).clamp(min=1.0)
+            valid_f = token_valid.unsqueeze(-1).to(tokens.dtype)
+            study_embed = (tokens * valid_f).sum(dim=1) / valid_f.sum(dim=1).clamp(min=1.0)
+
         aux_logit = self.aux_any_abnormal(study_embed).squeeze(-1)
 
         out: dict[str, torch.Tensor] = {
-            "logits": logits,                                   # (B, 12)
-            "aux_logit": aux_logit,                             # (B,)
-            "attn_weights": attn_weights.reshape(B, self.n_labels, S, K),  # (B, 12, 6, K)
-            "study_embed": study_embed,                         # (B, D)
+            "logits": logits,             # (B, 12)
+            "aux_logit": aux_logit,       # (B,)
+            "attn_weights": attn_map,     # (B, 12, S, K)
+            "study_embed": study_embed,   # (B, study_dim)
         }
         if self.use_contrastive and self.img_proj is not None:
             out["img_proj"] = self.img_proj(study_embed)
@@ -551,6 +733,7 @@ def build_model(
 
     print(
         f"[build_model] {cfg.BACKBONE_NAME} | raw_dim={embed_dim} -> proj_dim={model.embed_dim} | "
+        f"pool={model.pool_mode} | ch={getattr(cfg, 'INPUT_CHANNEL_MODE', 'gray3')} | "
         f"trainable={trainable:,}/{total:,} ({100.0 * trainable / total:.2f}%) | "
         f"{adapt_desc} | dual_scale={model.use_dual_scale} | bigru={model.use_bigru} | "
         f"drop_path={drop_path} | contrastive={cfg.USE_CONTRASTIVE}"
