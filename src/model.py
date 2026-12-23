@@ -374,7 +374,20 @@ class KneeMRIModelV2(nn.Module):
         self.use_dual_scale = getattr(cfg, "USE_DUAL_SCALE", False)
         self.scale_dropout_p = float(getattr(cfg, "SCALE_DROPOUT_P", 0.15))
         self.pool_mode = getattr(cfg, "POOL_MODE", "slot_concat")  # "slot_concat" (v4) | "cross_attn" (legacy v2/v3)
+        self.input_channel_mode = getattr(cfg, "INPUT_CHANNEL_MODE", "gray3")
         self.n_total_slots = self.n_slots * (2 if self.use_dual_scale else 1)
+
+        # Non-persistent ImageNet normalization buffers (so legacy checkpoints load with strict=True!)
+        self.register_buffer(
+            "_img_mean",
+            torch.tensor(cfg.IMAGENET_MEAN, dtype=torch.float32),
+            persistent=False,
+        )
+        self.register_buffer(
+            "_img_std",
+            torch.tensor(cfg.IMAGENET_STD, dtype=torch.float32),
+            persistent=False,
+        )
 
         # Bottleneck projection (`PROJ_DIM = 256` keeps head <1M params across DINOv3/ConvNeXt/ResNet50d)
         proj_dim_cfg = getattr(cfg, "PROJ_DIM", None)
@@ -577,20 +590,72 @@ class KneeMRIModelV2(nn.Module):
 
         return eff
 
+    def _prepare_input_images(self, images: torch.Tensor, slot_mask: torch.Tensor) -> torch.Tensor:
+        """Auto-convert 5D `(B, S, K, H, W)` uint8/float -> ImageNet-normalized 6D `(B, S, K, 3, H, W)` on GPU.
+
+        When `images` is already 6D (e.g. from `CUDAPrefetcher` or legacy float32 loader), returns as-is.
+        """
+        if images.ndim == 6:
+            return images
+
+        from src.dataset import prepare_images_on_device
+
+        target_dtype = torch.float16 if (images.is_cuda and torch.is_autocast_enabled()) else torch.float32
+        return prepare_images_on_device(
+            images=images,
+            slot_mask=slot_mask,
+            mean=self._img_mean,
+            std=self._img_std,
+            channel_mode=self.input_channel_mode,
+            dtype=target_dtype,
+        )
+
+    def _interpolate_slice_pos_embed(
+        self,
+        K: int,
+        slice_pos: torch.Tensor | None,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Return `(1, 1, K, D)` or `(B, S, K, D)` slice depth embeddings via linear interpolation.
+
+        When `slice_pos` (`(B, S, K)` in `[0, 1]`) is provided (e.g. stratified bin sampling or
+        even/odd z-TTA), smoothly interpolates `self.slice_pos_embed` along K without adding new
+        parameters — 100% compatible with existing checkpoints.
+        """
+        if slice_pos is None:
+            return self.slice_pos_embed[:, :, :K, :].to(dtype=dtype)
+
+        emb = self.slice_pos_embed[0, 0].to(dtype=dtype)  # (K_param, D)
+        k_param = emb.shape[0]
+        if k_param <= 1:
+            return emb.view(1, 1, 1, -1).expand(slice_pos.shape[0], slice_pos.shape[1], K, -1)
+
+        coords = slice_pos.to(device=emb.device, dtype=torch.float32).clamp(0.0, 1.0) * float(k_param - 1)
+        idx_lo = coords.floor().long().clamp(0, k_param - 1)
+        idx_hi = coords.ceil().long().clamp(0, k_param - 1)
+        alpha = (coords - idx_lo.float()).to(dtype=dtype).unsqueeze(-1)  # (B, S, K, 1)
+
+        emb_lo = emb[idx_lo]  # (B, S, K, D)
+        emb_hi = emb[idx_hi]  # (B, S, K, D)
+        return (1.0 - alpha) * emb_lo + alpha * emb_hi
+
     def forward(
         self,
         images: torch.Tensor,
         slot_mask: torch.Tensor,
         slot_dropout_p: float = 0.0,
+        slice_pos: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
-        """Forward pass returning logits, aux_logit, attention map `(B, 12, 6, K)`, and study_embed."""
+        """Forward pass returning logits, aux_logit, attention map `(B, 12, S, K)`, and study_embed."""
+        images = self._prepare_input_images(images, slot_mask)
         B, S, K = images.shape[:3]
 
         # 1. Masked 2D backbone feature extraction + bottleneck projection -> (B, S, K, D)
         slice_feats = self.encode_valid_slots(images, slot_mask)
 
-        # 2. Add slice positional embedding (+ optional BiGRU if enabled)
-        x = slice_feats + self.slice_pos_embed[:, :, :K, :]
+        # 2. Add continuous/interpolated slice positional embedding (+ optional BiGRU if enabled)
+        pos_emb = self._interpolate_slice_pos_embed(K, slice_pos, dtype=slice_feats.dtype)
+        x = slice_feats + pos_emb
         if self.use_bigru and self.slice_gru is not None and self.gru_norm is not None and self.gru_drop is not None:
             x_flat = x.reshape(B * S, K, self.embed_dim)
             self.slice_gru.flatten_parameters()

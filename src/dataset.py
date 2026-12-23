@@ -31,47 +31,105 @@ from torch.utils.data import DataLoader, Dataset
 from src.config import CFG
 
 
+def _select_slice_indices(
+    k_cache: int,
+    target_k: int,
+    stratified: bool = False,
+    z_pass: str | None = None,
+) -> list[int]:
+    """Select `target_k` slice indices from `k_cache` slices.
+
+    Modes:
+      - `target_k >= k_cache`: returns all `[0, ..., k_cache - 1]`.
+      - `z_pass == "even"`: first slice of each bin (e.g. `[0, 2, 4, 6, 8, 10]` for 12 -> 6).
+      - `z_pass == "odd"`:  last slice of each bin (e.g. `[1, 3, 5, 7, 9, 11]` for 12 -> 6).
+      - `stratified=True`:  1 random slice per equal bin (TSN-style training jitter, unlocks 100% of cached slices).
+      - default:            deterministic evenly spaced `linspace` indices.
+    """
+    if target_k >= k_cache:
+        return list(range(k_cache))
+
+    if z_pass in ("even", "odd") or stratified:
+        edges = np.linspace(0, k_cache, target_k + 1)
+        idxs: list[int] = []
+        for b in range(target_k):
+            lo = int(edges[b])
+            hi = max(lo + 1, int(edges[b + 1]))
+            if z_pass == "even":
+                idxs.append(lo)
+            elif z_pass == "odd":
+                idxs.append(min(k_cache - 1, hi - 1))
+            else:
+                idxs.append(random.randint(lo, min(k_cache - 1, hi - 1)))
+        return idxs
+
+    return [int(round(i)) for i in np.linspace(0, k_cache - 1, target_k)]
+
+
 def _subsample_slices(volume: np.ndarray, target_k: int) -> np.ndarray:
     """Evenly subsample `(S, K_cache, H, W)` -> `(S, target_k, H, W)` if `target_k < K_cache`."""
     k_cache = volume.shape[1]
     if target_k >= k_cache:
         return volume
-    idxs = [int(round(i)) for i in np.linspace(0, k_cache - 1, target_k)]
+    idxs = _select_slice_indices(k_cache, target_k, stratified=False)
     return volume[:, idxs]
 
 
+def _warp_slot_hwk(slot_u8: np.ndarray, mat: np.ndarray, w: int, h: int) -> np.ndarray:
+    """Warp all `K` slices of a slot `(K, H, W)` in a single multi-channel `cv2.warpAffine` call."""
+    hwk = np.ascontiguousarray(slot_u8.transpose(1, 2, 0))  # (H, W, K)
+    warped = cv2.warpAffine(
+        hwk,
+        mat,
+        (w, h),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=0,
+    )
+    if warped.ndim == 2:
+        warped = warped[:, :, None]
+    return warped.transpose(2, 0, 1)
+
+
 def _apply_study_augmentations(
-    volume_f32: np.ndarray,
+    volume_u8: np.ndarray,
     slot_mask: np.ndarray,
     cfg: CFG,
-    extra_volume_f32: np.ndarray | None = None,
+    extra_volume_u8: np.ndarray | None = None,
     extra_slot_mask: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray | None]:
-    """Apply study-consistent spatial & intensity augmentations to `(S, K, H, W)` in [0, 1].
+    slice_pos: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
+    """Apply study-consistent spatial & intensity augmentations directly on `uint8` `(S, K, H, W)`.
 
-    When `extra_volume_f32` (e.g. 110mm zoomed ROI scale) is provided, the EXACT same
-    random 3D mirror, affine matrix, and brightness/contrast jitter are applied to both
-    scales so they stay 100% geometrically synchronized.
+    Optimizations vs v3:
+      - Operates natively on `uint8` (no float32 buffer allocation in CPU workers).
+      - Vectorized multi-channel `(H, W, K)` `cv2.warpAffine`: 1 C++ call per slot instead of `K`.
+      - 256-entry LUT for brightness/contrast jitter (~10x faster than float32 array math).
+      - Updates `slice_pos` `(S, K)` when 3D Left <-> Right mirror reverses Sagittal slice order.
     """
-    S, K, H, W = volume_f32.shape
+    S, K, H, W = volume_u8.shape
     sag_idxs = [i for i, (plane, _) in enumerate(cfg.CANONICAL_SLOTS) if plane == "Sagittal"]
     other_idxs = [i for i, (plane, _) in enumerate(cfg.CANONICAL_SLOTS) if plane != "Sagittal"]
 
+    vol = volume_u8.copy()
+    extra = extra_volume_u8.copy() if extra_volume_u8 is not None else None
+    pos_out = slice_pos.copy() if slice_pos is not None else None
+
     # 1. 3D-accurate Left <-> Right knee mirror
     if random.random() < cfg.AUG_HFLIP_P:
-        volume_f32 = volume_f32.copy()
         if sag_idxs:
-            volume_f32[sag_idxs] = volume_f32[sag_idxs, ::-1, :, :]
+            vol[sag_idxs] = vol[sag_idxs, ::-1, :, :]
+            if pos_out is not None:
+                pos_out[sag_idxs] = 1.0 - pos_out[sag_idxs, ::-1]
         if other_idxs:
-            volume_f32[other_idxs] = volume_f32[other_idxs, :, :, ::-1]
-        if extra_volume_f32 is not None:
-            extra_volume_f32 = extra_volume_f32.copy()
+            vol[other_idxs] = vol[other_idxs, :, :, ::-1]
+        if extra is not None:
             if sag_idxs:
-                extra_volume_f32[sag_idxs] = extra_volume_f32[sag_idxs, ::-1, :, :]
+                extra[sag_idxs] = extra[sag_idxs, ::-1, :, :]
             if other_idxs:
-                extra_volume_f32[other_idxs] = extra_volume_f32[other_idxs, :, :, ::-1]
+                extra[other_idxs] = extra[other_idxs, :, :, ::-1]
 
-    # 2. Study-consistent mild affine (rotation + shift + scale)
+    # 2. Study-consistent mild affine (1 multi-channel cv2.warpAffine call per present slot)
     if random.random() < cfg.AUG_AFFINE_P:
         angle = random.uniform(-cfg.AUG_ROT_DEG, cfg.AUG_ROT_DEG)
         scale = random.uniform(cfg.AUG_SCALE_RANGE[0], cfg.AUG_SCALE_RANGE[1])
@@ -84,29 +142,71 @@ def _apply_study_augmentations(
 
         for s in range(S):
             if slot_mask[s] != 0:
-                for k in range(K):
-                    volume_f32[s, k] = cv2.warpAffine(
-                        volume_f32[s, k], mat, (W, H),
-                        flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0,
-                    )
-            if extra_volume_f32 is not None and extra_slot_mask is not None and extra_slot_mask[s] != 0:
-                for k in range(K):
-                    extra_volume_f32[s, k] = cv2.warpAffine(
-                        extra_volume_f32[s, k], mat, (W, H),
-                        flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0,
-                    )
+                vol[s] = _warp_slot_hwk(vol[s], mat, W, H)
+            if extra is not None and extra_slot_mask is not None and extra_slot_mask[s] != 0:
+                extra[s] = _warp_slot_hwk(extra[s], mat, W, H)
 
-    # 3. Mild study-consistent brightness/contrast jitter (MRI scanner gain variation)
+    # 3. Mild study-consistent brightness/contrast jitter via 256-entry uint8 LUT
     if random.random() < cfg.AUG_JITTER_P:
         alpha = 1.0 + random.uniform(-cfg.AUG_BRIGHTNESS_CONTRAST, cfg.AUG_BRIGHTNESS_CONTRAST)
-        beta = random.uniform(-cfg.AUG_BRIGHTNESS_CONTRAST, cfg.AUG_BRIGHTNESS_CONTRAST)
+        beta = random.uniform(-cfg.AUG_BRIGHTNESS_CONTRAST, cfg.AUG_BRIGHTNESS_CONTRAST) * 255.0
+        lut = np.clip(np.arange(256, dtype=np.float32) * alpha + beta, 0.0, 255.0).astype(np.uint8)
         for s in range(S):
             if slot_mask[s] != 0:
-                volume_f32[s] = np.clip(volume_f32[s] * alpha + beta, 0.0, 1.0)
-            if extra_volume_f32 is not None and extra_slot_mask is not None and extra_slot_mask[s] != 0:
-                extra_volume_f32[s] = np.clip(extra_volume_f32[s] * alpha + beta, 0.0, 1.0)
+                vol[s] = lut[vol[s]]
+            if extra is not None and extra_slot_mask is not None and extra_slot_mask[s] != 0:
+                extra[s] = lut[extra[s]]
 
-    return volume_f32, extra_volume_f32
+    return vol, extra, pos_out
+
+
+def prepare_images_on_device(
+    images: torch.Tensor,
+    slot_mask: torch.Tensor,
+    mean: torch.Tensor,
+    std: torch.Tensor,
+    channel_mode: str = "gray3",
+    dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Convert 5D `(B, S, K, H, W)` uint8/float -> ImageNet-normalized 6D `(B, S, K, 3, H, W)` on GPU.
+
+    If `images` is already 6D `(B, S, K, 3, H, W)` (legacy float32 loader), returns it as-is.
+    Missing slots (`slot_mask <= 0.5`) are strictly zeroed.
+    """
+    if images.ndim == 6:
+        return images.to(dtype=dtype) if dtype is not None else images
+
+    target_dtype = dtype or (torch.float16 if images.is_cuda else torch.float32)
+    x = images.to(dtype=target_dtype)
+    if images.dtype == torch.uint8:
+        x = x * (1.0 / 255.0)
+
+    if channel_mode == "triplet":
+        K = x.shape[2]
+        prev_idx = torch.arange(K, device=x.device).sub(1).clamp(0, K - 1)
+        next_idx = torch.arange(K, device=x.device).add(1).clamp(0, K - 1)
+        x3 = torch.stack([x.index_select(2, prev_idx), x, x.index_select(2, next_idx)], dim=3)
+    else:
+        x3 = x.unsqueeze(3)  # broadcasts cleanly to 3 channels against mean/std (1, 1, 1, 3, 1, 1)
+
+    m = mean.to(device=x.device, dtype=target_dtype).view(1, 1, 1, 3, 1, 1)
+    s = std.to(device=x.device, dtype=target_dtype).view(1, 1, 1, 3, 1, 1)
+    out = (x3 - m) / s
+
+    valid_mask = (slot_mask > 0.5).to(dtype=target_dtype).view(slot_mask.shape[0], slot_mask.shape[1], 1, 1, 1, 1)
+    return out * valid_mask
+
+
+def _worker_init_fn(worker_id: int) -> None:
+    """Disable OpenCV internal thread pools inside DataLoader workers and seed RNGs cleanly."""
+    cv2.setNumThreads(0)
+    try:
+        cv2.ocl.setUseOpenCL(False)
+    except Exception:
+        pass
+    seed = (torch.initial_seed() + worker_id) % (2**32)
+    random.seed(seed)
+    np.random.seed(seed)
 
 
 def _assemble_slice_channels(
@@ -227,34 +327,67 @@ class CachedKneeMRIDataset(Dataset):
     def __getitem__(self, idx: int) -> dict[str, Any]:
         study_id = self.study_ids[idx]
         vol_u8, slot_mask = self._load_volume(study_id, self.volumes_dir)
-        vol_u8 = _subsample_slices(vol_u8, self.cfg.K_SLICES)
-        vol_f32 = vol_u8.astype(np.float32) * (1.0 / 255.0)
+        k_cache = vol_u8.shape[1]
+
+        use_stratified = self.is_train and bool(getattr(self.cfg, "USE_STRATIFIED_SLICE_SAMPLING", True))
+        idxs = _select_slice_indices(k_cache, self.cfg.K_SLICES, stratified=use_stratified)
+        vol_u8 = vol_u8[:, idxs]
+        base_pos = np.array(idxs, dtype=np.float32) / float(max(1, k_cache - 1))
+        slice_pos = np.broadcast_to(base_pos[None, :], (vol_u8.shape[0], len(idxs))).copy()
 
         channel_mode = getattr(self.cfg, "INPUT_CHANNEL_MODE", "gray3")
+        return_u8 = bool(getattr(self.cfg, "RETURN_UINT8_IMAGES", True))
 
         if self.use_dual_scale and self.roi110_volumes_dir is not None:
             roi_u8, roi_mask = self._load_volume(study_id, self.roi110_volumes_dir)
-            roi_u8 = _subsample_slices(roi_u8, self.cfg.K_SLICES)
-            roi_f32 = roi_u8.astype(np.float32) * (1.0 / 255.0)
+            roi_u8 = roi_u8[:, idxs]
 
             if self.is_train:
-                vol_f32, roi_f32 = _apply_study_augmentations(
-                    vol_f32, slot_mask, self.cfg, extra_volume_f32=roi_f32, extra_slot_mask=roi_mask
+                vol_u8, roi_u8, slice_pos = _apply_study_augmentations(
+                    vol_u8,
+                    slot_mask,
+                    self.cfg,
+                    extra_volume_u8=roi_u8,
+                    extra_slot_mask=roi_mask,
+                    slice_pos=slice_pos,
                 )
-            imgs_global = _assemble_slice_channels(vol_f32, slot_mask, self._mean, self._std, channel_mode)
-            imgs_roi = _assemble_slice_channels(roi_f32, roi_mask, self._mean, self._std, channel_mode)
-            # Concatenate along slot axis -> (12, K, 3, H, W) and (12,)
-            images = np.concatenate([imgs_global, imgs_roi], axis=0)
+
             slot_mask = np.concatenate([slot_mask, roi_mask], axis=0)
+            slice_pos = np.concatenate([slice_pos, slice_pos], axis=0)  # (12, K)
+            if return_u8:
+                images = np.concatenate([vol_u8, roi_u8], axis=0)  # (12, K, H, W) uint8
+                missing = slot_mask == 0
+                if np.any(missing):
+                    images[missing] = 0
+            else:
+                vol_f32 = vol_u8.astype(np.float32) * (1.0 / 255.0)
+                roi_f32 = roi_u8.astype(np.float32) * (1.0 / 255.0)
+                imgs_global = _assemble_slice_channels(vol_f32, slot_mask[:6], self._mean, self._std, channel_mode)
+                imgs_roi = _assemble_slice_channels(roi_f32, roi_mask, self._mean, self._std, channel_mode)
+                images = np.concatenate([imgs_global, imgs_roi], axis=0)
         else:
             if self.is_train:
-                vol_f32, _ = _apply_study_augmentations(vol_f32, slot_mask, self.cfg)
-            images = _assemble_slice_channels(vol_f32, slot_mask, self._mean, self._std, channel_mode)
+                vol_u8, _, slice_pos = _apply_study_augmentations(
+                    vol_u8,
+                    slot_mask,
+                    self.cfg,
+                    slice_pos=slice_pos,
+                )
+            if return_u8:
+                images = vol_u8  # (6, K, H, W) uint8
+                missing = slot_mask == 0
+                if np.any(missing):
+                    images = images.copy()
+                    images[missing] = 0
+            else:
+                vol_f32 = vol_u8.astype(np.float32) * (1.0 / 255.0)
+                images = _assemble_slice_channels(vol_f32, slot_mask, self._mean, self._std, channel_mode)
 
         item: dict[str, Any] = {
             "study_id": study_id,
-            "images": torch.from_numpy(images),               # (6, K, 3, H, W)
-            "slot_mask": torch.from_numpy(slot_mask),         # (6,)
+            "images": torch.from_numpy(images),               # (S, K, H, W) uint8 or (S, K, 3, H, W) f32
+            "slot_mask": torch.from_numpy(slot_mask),         # (S,)
+            "slice_pos": torch.from_numpy(slice_pos),         # (S, K) normalized depth in [0, 1]
             "targets": torch.from_numpy(self.targets[idx]),   # (12,)
             "label_mask": torch.from_numpy(self.masks[idx]),  # (12,)
             "label_weight": torch.from_numpy(self.weights[idx]),  # (12,)
@@ -284,9 +417,27 @@ def build_dataloaders(
     text_embeddings: dict[str, torch.Tensor] | None = None,
     roi110_volumes_dir: Path | None = None,
 ) -> tuple[DataLoader, DataLoader, DataLoader]:
-    """Build prefetched, pin-memory DataLoaders for train, gold_val, and weak_val."""
+    """Build prefetched, pin-memory DataLoaders with gold oversampling and smart worker allocation."""
+    gold_factor = int(getattr(cfg, "GOLD_OVERSAMPLE_FACTOR", 1))
+    if gold_factor > 1:
+        gold_lookup = unified_labels_df.set_index("StudyInstanceUID")["is_gold"].to_dict()
+        eff_train_ids: list[str] = []
+        n_gold = 0
+        for sid in train_ids:
+            if bool(gold_lookup.get(sid, False)):
+                eff_train_ids.extend([sid] * gold_factor)
+                n_gold += 1
+            else:
+                eff_train_ids.append(sid)
+        print(
+            f"[build_dataloaders] Gold-anchor oversampling {gold_factor}x: "
+            f"{n_gold} gold -> {n_gold * gold_factor} rows | total train rows={len(eff_train_ids)}"
+        )
+    else:
+        eff_train_ids = list(train_ids)
+
     train_ds = CachedKneeMRIDataset(
-        train_ids, unified_labels_df, volumes_dir, cfg, mode="train",
+        eff_train_ids, unified_labels_df, volumes_dir, cfg, mode="train",
         text_embeddings=text_embeddings, roi110_volumes_dir=roi110_volumes_dir,
     )
     gold_val_ds = CachedKneeMRIDataset(
@@ -298,34 +449,47 @@ def build_dataloaders(
         roi110_volumes_dir=roi110_volumes_dir,
     )
 
-    nw = cfg.NUM_WORKERS
-    common_kwargs: dict[str, Any] = {
-        "num_workers": nw,
+    train_nw = int(cfg.NUM_WORKERS)
+    train_kwargs: dict[str, Any] = {
+        "num_workers": train_nw,
         "pin_memory": cfg.PIN_MEMORY,
     }
-    if nw > 0:
-        common_kwargs["prefetch_factor"] = cfg.PREFETCH_FACTOR
-        common_kwargs["persistent_workers"] = cfg.PERSISTENT_WORKERS
+    if train_nw > 0:
+        train_kwargs["prefetch_factor"] = cfg.PREFETCH_FACTOR
+        train_kwargs["persistent_workers"] = cfg.PERSISTENT_WORKERS
+        train_kwargs["worker_init_fn"] = _worker_init_fn
+
+    val_nw = min(int(getattr(cfg, "VAL_NUM_WORKERS", 2)), train_nw)
+    weak_val_kwargs: dict[str, Any] = {
+        "num_workers": val_nw,
+        "pin_memory": cfg.PIN_MEMORY,
+    }
+    if val_nw > 0:
+        weak_val_kwargs["prefetch_factor"] = cfg.PREFETCH_FACTOR
+        weak_val_kwargs["persistent_workers"] = False  # exit after val pass so train_loader keeps all CPU cores
+        weak_val_kwargs["worker_init_fn"] = _worker_init_fn
 
     train_loader = DataLoader(
         train_ds,
         batch_size=cfg.BATCH_SIZE,
         shuffle=True,
         drop_last=True,
-        **common_kwargs,
+        **train_kwargs,
     )
+    # gold_val has only 11-12 studies: 0 workers avoids spawning idle processes
     gold_val_loader = DataLoader(
         gold_val_ds,
         batch_size=cfg.BATCH_SIZE,
         shuffle=False,
         drop_last=False,
-        **common_kwargs,
+        num_workers=0,
+        pin_memory=cfg.PIN_MEMORY,
     )
     weak_val_loader = DataLoader(
         weak_val_ds,
         batch_size=cfg.BATCH_SIZE,
         shuffle=False,
         drop_last=False,
-        **common_kwargs,
+        **weak_val_kwargs,
     )
     return train_loader, gold_val_loader, weak_val_loader

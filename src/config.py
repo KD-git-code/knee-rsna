@@ -205,7 +205,10 @@ class CFG:
     TVERSKY_GAMMA: float = 0.75
     TVERSKY_WARMUP_EPOCHS: int = 3  # pure BCE for Epochs 1-3 while head & CNN settle
     TVERSKY_RAMP_EPOCHS: int = 3    # linear ramp 0 -> 1 over Epochs 4-6
-    NUM_WORKERS: int = 2
+    NUM_WORKERS: int = 4
+    VAL_NUM_WORKERS: int = 2  # non-persistent workers for weak_val (gold_val uses 0)
+    RETURN_UINT8_IMAGES: bool = True  # transfer 1-ch uint8 over IPC/PCIe (12x smaller) and normalize in fp16 on GPU
+    USE_CUDA_PREFETCHER: bool = True  # dedicated CUDA stream for async H2D DMA + compute overlap
     PREFETCH_FACTOR: int = 2
     PIN_MEMORY: bool = True
     PERSISTENT_WORKERS: bool = True
@@ -220,6 +223,11 @@ class CFG:
     AUG_SCALE_RANGE: tuple[float, float] = (0.9, 1.1)
     AUG_JITTER_P: float = 0.5
     AUG_BRIGHTNESS_CONTRAST: float = 0.10
+    USE_STRATIFIED_SLICE_SAMPLING: bool = True  # sample 1 random slice per bin when K_SLICES < K_CACHE
+    GOLD_OVERSAMPLE_FACTOR: int = 6  # oversample the 46 gold anchor studies in train_loader
+    MIXUP_ALPHA: float = 0.2  # 3D study-level MixUp Beta(alpha, alpha) on GPU (0.0 disables)
+    MIXUP_PROB: float = 0.5  # probability of applying MixUp per micro-batch
+    USE_Z_TTA: bool = True  # 2-pass even/odd slice-bin TTA at inference when K_SLICES < K_CACHE
 
     # Contrastive learning defaults
     USE_CONTRASTIVE: bool = False

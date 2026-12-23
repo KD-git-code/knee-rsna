@@ -50,9 +50,10 @@ def evaluate_loader(
     for batch in loader:
         images = batch["images"].to(device, non_blocking=True)
         slot_mask = batch["slot_mask"].to(device, non_blocking=True)
+        slice_pos = batch["slice_pos"].to(device, non_blocking=True) if "slice_pos" in batch else None
 
         with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
-            outputs = model(images, slot_mask, slot_dropout_p=0.0)
+            outputs = model(images, slot_mask, slot_dropout_p=0.0, slice_pos=slice_pos)
 
         all_logits.append(outputs["logits"].float().cpu().numpy())
         all_targets.append(batch["targets"].numpy())

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import random
 import time
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,7 @@ from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
 from src.config import CFG
+from src.dataset import prepare_images_on_device
 from src.eval import evaluate_loader
 from src.losses import CompositeLoss
 
@@ -238,6 +240,172 @@ def load_checkpoint(
 
 
 # ---------------------------------------------------------------------------
+# 3b. Dedicated CUDA-Stream Prefetcher & 3D Study-Level MixUp
+# ---------------------------------------------------------------------------
+
+class CUDAPrefetcher:
+    """Overlaps Batch N+1 H2D DMA + fp16 ImageNet normalization with Batch N GPU compute.
+
+    On CPU (or when `USE_CUDA_PREFETCHER=False`), degrades cleanly to synchronous iteration
+    while still running `prepare_images_on_device` so downstream training code is identical.
+    """
+
+    def __init__(
+        self,
+        loader: DataLoader,
+        device: torch.device | str,
+        cfg: CFG,
+        use_amp: bool = True,
+    ) -> None:
+        self.loader = loader
+        self.device = torch.device(device)
+        self.cfg = cfg
+        self.use_amp = use_amp
+        self.channel_mode = getattr(cfg, "INPUT_CHANNEL_MODE", "gray3")
+        self.use_cuda_stream = (
+            torch.cuda.is_available()
+            and self.device.type == "cuda"
+            and bool(getattr(cfg, "USE_CUDA_PREFETCHER", True))
+        )
+        self._mean = torch.tensor(cfg.IMAGENET_MEAN, device=self.device, dtype=torch.float32)
+        self._std = torch.tensor(cfg.IMAGENET_STD, device=self.device, dtype=torch.float32)
+
+    def __len__(self) -> int:
+        return len(self.loader)
+
+    def _move_and_prepare(self, batch: dict[str, Any]) -> dict[str, Any]:
+        non_blocking = self.device.type == "cuda"
+        images = batch["images"].to(self.device, non_blocking=non_blocking)
+        slot_mask = batch["slot_mask"].to(self.device, non_blocking=non_blocking)
+        target_dtype = torch.float16 if (self.use_amp and self.device.type == "cuda") else torch.float32
+        images = prepare_images_on_device(
+            images=images,
+            slot_mask=slot_mask,
+            mean=self._mean,
+            std=self._std,
+            channel_mode=self.channel_mode,
+            dtype=target_dtype,
+        )
+        out: dict[str, Any] = {
+            "images": images,
+            "slot_mask": slot_mask,
+            "targets": batch["targets"].to(self.device, non_blocking=non_blocking),
+            "label_mask": batch["label_mask"].to(self.device, non_blocking=non_blocking),
+            "label_weight": batch["label_weight"].to(self.device, non_blocking=non_blocking),
+        }
+        if "slice_pos" in batch:
+            out["slice_pos"] = batch["slice_pos"].to(self.device, non_blocking=non_blocking)
+        if self.cfg.USE_CONTRASTIVE and "text_embed" in batch:
+            out["text_embed"] = batch["text_embed"].to(self.device, non_blocking=non_blocking)
+            out["has_text"] = batch["has_text"].to(self.device, non_blocking=non_blocking)
+        return out
+
+    def __iter__(self):
+        data_iter = iter(self.loader)
+        if not self.use_cuda_stream:
+            while True:
+                t0 = time.perf_counter()
+                try:
+                    raw_batch = next(data_iter)
+                except StopIteration:
+                    return
+                data_dt = time.perf_counter() - t0
+                yield self._move_and_prepare(raw_batch), data_dt
+            return
+
+        stream = torch.cuda.Stream(device=self.device)
+        next_batch: dict[str, Any] | None = None
+        next_data_dt = 0.0
+
+        def _preload() -> None:
+            nonlocal next_batch, next_data_dt
+            t0 = time.perf_counter()
+            try:
+                raw = next(data_iter)
+            except StopIteration:
+                next_batch = None
+                next_data_dt = 0.0
+                return
+            next_data_dt = time.perf_counter() - t0
+            with torch.cuda.stream(stream):
+                next_batch = self._move_and_prepare(raw)
+
+        _preload()
+        while next_batch is not None:
+            cur_stream = torch.cuda.current_stream(device=self.device)
+            cur_stream.wait_stream(stream)
+            batch = next_batch
+            data_dt = next_data_dt
+            for v in batch.values():
+                if isinstance(v, torch.Tensor):
+                    v.record_stream(cur_stream)
+            _preload()
+            yield batch, data_dt
+
+
+def _apply_study_mixup_gpu(
+    images: torch.Tensor,
+    slot_mask: torch.Tensor,
+    slice_pos: torch.Tensor | None,
+    batch_gpu: dict[str, torch.Tensor],
+    alpha: float,
+    prob: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, dict[str, torch.Tensor], bool]:
+    """Apply 3D Study-Level MixUp on GPU with exact handling of missing slots & masked weak labels.
+
+    Guarantees:
+      - Derangement shift (no study is mixed with itself).
+      - `lam = max(lam, 1 - lam) >= 0.5` so dominant anatomy is preserved.
+      - Missing/uncertain labels (`label_mask == 0`) never inject fake zeros into valid targets.
+    """
+    B = images.shape[0]
+    if alpha <= 0.0 or prob <= 0.0 or B < 2 or random.random() >= prob:
+        return images, slot_mask, slice_pos, batch_gpu, False
+
+    lam = float(np.random.beta(alpha, alpha))
+    lam = max(lam, 1.0 - lam)
+    shift = random.randint(1, B - 1)
+    perm = torch.roll(torch.arange(B, device=images.device), shifts=shift)
+
+    images_mix = lam * images + (1.0 - lam) * images[perm]
+    slot_mask_mix = torch.maximum(slot_mask, slot_mask[perm])
+    slice_pos_mix = (
+        lam * slice_pos + (1.0 - lam) * slice_pos[perm]
+        if slice_pos is not None
+        else None
+    )
+
+    m1 = batch_gpu["label_mask"]
+    m2 = m1[perm]
+    t1 = batch_gpu["targets"]
+    t2 = t1[perm]
+    w1 = batch_gpu["label_weight"]
+    w2 = w1[perm]
+
+    both = (m1 > 0.5) & (m2 > 0.5)
+    only1 = (m1 > 0.5) & (m2 <= 0.5)
+    only2 = (m1 <= 0.5) & (m2 > 0.5)
+
+    t_mix = torch.where(
+        both,
+        lam * t1 + (1.0 - lam) * t2,
+        torch.where(only1, t1, torch.where(only2, t2, torch.zeros_like(t1))),
+    )
+    w_mix = torch.where(
+        both,
+        lam * w1 + (1.0 - lam) * w2,
+        torch.where(only1, lam * w1, torch.where(only2, (1.0 - lam) * w2, torch.zeros_like(w1))),
+    )
+    m_mix = torch.maximum(m1, m2)
+
+    mixed_batch_gpu = dict(batch_gpu)
+    mixed_batch_gpu["targets"] = t_mix
+    mixed_batch_gpu["label_mask"] = m_mix
+    mixed_batch_gpu["label_weight"] = w_mix
+    return images_mix, slot_mask_mix, slice_pos_mix, mixed_batch_gpu, True
+
+
+# ---------------------------------------------------------------------------
 # 4. Main Fold Trainer
 # ---------------------------------------------------------------------------
 
@@ -373,34 +541,34 @@ def train_fold(
 
         data_time_total = 0.0
         gpu_time_total = 0.0
-        t_iter_start = time.perf_counter()
+        mixup_alpha = float(getattr(cfg, "MIXUP_ALPHA", 0.0))
+        mixup_prob = float(getattr(cfg, "MIXUP_PROB", 0.0))
+        prefetcher = CUDAPrefetcher(train_loader, device=device, cfg=cfg, use_amp=use_cuda)
 
-        pbar = tqdm(train_loader, desc=f"Fold {fold} | Epoch {epoch + 1}/{cfg.EPOCHS}")
-        for batch_idx, batch in enumerate(pbar):
-            data_time_total += time.perf_counter() - t_iter_start
+        pbar = tqdm(prefetcher, total=len(train_loader), desc=f"Fold {fold} | Epoch {epoch + 1}/{cfg.EPOCHS}")
+        for batch_idx, (batch_gpu, data_dt) in enumerate(pbar):
+            data_time_total += data_dt
             t_gpu_start = time.perf_counter()
 
-            images = batch["images"].to(device, non_blocking=True)
-            slot_mask = batch["slot_mask"].to(device, non_blocking=True)
-            batch_gpu = {
-                "targets": batch["targets"].to(device, non_blocking=True),
-                "label_mask": batch["label_mask"].to(device, non_blocking=True),
-                "label_weight": batch["label_weight"].to(device, non_blocking=True),
-            }
-            if cfg.USE_CONTRASTIVE and "text_embed" in batch:
-                batch_gpu["text_embed"] = batch["text_embed"].to(device, non_blocking=True)
-                batch_gpu["has_text"] = batch["has_text"].to(device, non_blocking=True)
+            images = batch_gpu["images"]
+            slot_mask = batch_gpu["slot_mask"]
+            slice_pos = batch_gpu.get("slice_pos")
+
+            images, slot_mask, slice_pos, batch_gpu, did_mixup = _apply_study_mixup_gpu(
+                images, slot_mask, slice_pos, batch_gpu, alpha=mixup_alpha, prob=mixup_prob
+            )
+            eff_contra_scale = 0.0 if did_mixup else contra_scale
 
             with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_cuda):
-                outputs = exec_model(images, slot_mask, slot_dropout_p=cfg.SLOT_DROPOUT_P)
+                outputs = exec_model(images, slot_mask, slot_dropout_p=cfg.SLOT_DROPOUT_P, slice_pos=slice_pos)
                 text_proj = (
                     raw_model.text_proj(batch_gpu["text_embed"])
-                    if (cfg.USE_CONTRASTIVE and raw_model.text_proj is not None and "text_embed" in batch_gpu)
+                    if (cfg.USE_CONTRASTIVE and eff_contra_scale > 0.0 and raw_model.text_proj is not None and "text_embed" in batch_gpu)
                     else None
                 )
                 loss, parts, per_label = criterion(
                     outputs, batch_gpu, text_proj=text_proj,
-                    tversky_scale=tversky_scale, contra_scale=contra_scale,
+                    tversky_scale=tversky_scale, contra_scale=eff_contra_scale,
                 )
                 scaled_loss = loss / cfg.GRAD_ACCUM_STEPS
 
@@ -410,10 +578,12 @@ def train_fold(
             if is_step_boundary:
                 scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(trainable_params, cfg.GRAD_CLIP_NORM)
+                scale_before = scaler.get_scale() if use_cuda else 1.0
                 scaler.step(optimizer)
                 scaler.update()
                 optimizer.zero_grad(set_to_none=True)
-                scheduler.step()
+                if (not use_cuda) or (scaler.get_scale() >= scale_before):
+                    scheduler.step()
                 if ema is not None:
                     ema.update(raw_model)
                 global_step += 1
@@ -451,7 +621,6 @@ def train_fold(
                 )
 
             pbar.set_postfix(loss=f"{parts['total']:.3f}", bce=f"{parts['bce']:.3f}")
-            t_iter_start = time.perf_counter()
 
         # Dual evaluation using EMA weights when enabled
         eval_ctx = ema.apply_to(raw_model) if ema is not None else contextlib.nullcontext(raw_model)
@@ -530,18 +699,29 @@ def train_fold(
             )
             print(f"  -> new best gold_val AUC ({best_gold_auc:.4f}) saved to {best_gold_path.name}")
 
-    # Upload best checkpoints as a W&B Artifact so nothing depends on Kaggle session lifetime
+    # Upload best checkpoints + OOF val predictions as a W&B Artifact segregated by model type & fold
     if wb_run is not None:
         import wandb
+        model_tag = cfg.BACKBONE_NAME.split(".")[0].replace("/", "_")
+        scale_tag = "dual" if getattr(cfg, "USE_DUAL_SCALE", False) else f"fov{int(round(cfg.TARGET_FOV_MM))}"
+        art_name = f"rsna-{model_tag}-{scale_tag}-fold{fold}-ckpts"
         art = wandb.Artifact(
-            name=f"rsna-v2-fold{fold}-ckpts",
+            name=art_name,
             type="model",
-            metadata={"best_weak_auc": best_weak_auc, "best_gold_auc": best_gold_auc, "fold": fold},
+            metadata={
+                "run_name": run_name or wb_run.name,
+                "backbone": cfg.BACKBONE_NAME,
+                "scale": scale_tag,
+                "fold": fold,
+                "best_weak_auc": best_weak_auc,
+                "best_gold_auc": best_gold_auc,
+            },
         )
-        for p in (best_weak_path, best_gold_path):
+        for p in (best_weak_path, best_gold_path, val_preds_path):
             if p.exists():
                 art.add_file(str(p))
         wb_run.log_artifact(art)
+        print(f"[wandb] Logged artifact '{art_name}' (ckpts + val_preds_fold{fold}.npz)")
         wb_run.finish()
 
     return {

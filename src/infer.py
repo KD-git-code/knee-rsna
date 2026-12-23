@@ -25,7 +25,7 @@ from torch.utils.data import DataLoader, Dataset
 from tqdm.auto import tqdm
 
 from src.config import CFG
-from src.dataset import _assemble_slice_channels, _subsample_slices
+from src.dataset import _assemble_slice_channels, _select_slice_indices, _subsample_slices
 from src.model import build_model
 from src.preprocess import build_series_routing_table, extract_study_volume
 from src.train import ModelEMA, load_checkpoint
@@ -36,7 +36,12 @@ from src.train import ModelEMA, load_checkpoint
 # ---------------------------------------------------------------------------
 
 class TestKneeMRIDataset(Dataset):
-    """Reads `test_series/` DICOMs using the exact Stage 1 preprocessing pipeline."""
+    """Reads `test_series/` DICOMs using the exact Stage 1 preprocessing pipeline.
+
+    When `keep_full_k=True` (used for 2-pass even/odd `z`-TTA when `K_SLICES < K_CACHE`),
+    returns all `K_CACHE` uint8 slices once so `predict_single_model` runs both `z`-passes
+    on GPU with zero extra DICOM I/O.
+    """
 
     def __init__(
         self,
@@ -44,10 +49,12 @@ class TestKneeMRIDataset(Dataset):
         routing_df: pd.DataFrame,
         series_dir: Path,
         cfg: CFG,
+        keep_full_k: bool = False,
     ) -> None:
         self.study_ids = list(study_ids)
         self.series_dir = Path(series_dir)
         self.cfg = cfg
+        self.keep_full_k = keep_full_k
 
         # Group routing rows by StudyInstanceUID once for O(1) lookup per study
         self._routing_by_study: dict[str, pd.DataFrame] = {
@@ -66,6 +73,7 @@ class TestKneeMRIDataset(Dataset):
         study_routing = self._routing_by_study.get(study_id, self._empty_routing)
 
         channel_mode = getattr(self.cfg, "INPUT_CHANNEL_MODE", "gray3")
+        return_u8 = bool(getattr(self.cfg, "RETURN_UINT8_IMAGES", True)) or self.keep_full_k
         vol_u8, slot_mask, _ = extract_study_volume(
             study_id=study_id,
             study_routing_df=study_routing,
@@ -73,9 +81,14 @@ class TestKneeMRIDataset(Dataset):
             cfg=self.cfg,
             k_slices=self.cfg.K_CACHE,
         )
-        vol_u8 = _subsample_slices(vol_u8, self.cfg.K_SLICES)
-        vol_f32 = vol_u8.astype(np.float32) * (1.0 / 255.0)
-        images = _assemble_slice_channels(vol_f32, slot_mask, self._mean, self._std, channel_mode)
+        k_cache = vol_u8.shape[1]
+        if self.keep_full_k:
+            idxs = list(range(k_cache))
+        else:
+            idxs = _select_slice_indices(k_cache, self.cfg.K_SLICES, stratified=False)
+            vol_u8 = vol_u8[:, idxs]
+        base_pos = np.array(idxs, dtype=np.float32) / float(max(1, k_cache - 1))
+        slice_pos = np.broadcast_to(base_pos[None, :], (vol_u8.shape[0], len(idxs))).copy()
 
         if getattr(self.cfg, "USE_DUAL_SCALE", False):
             roi_cfg = CFG(
@@ -92,16 +105,30 @@ class TestKneeMRIDataset(Dataset):
                 cfg=roi_cfg,
                 k_slices=self.cfg.K_CACHE,
             )
-            roi_u8 = _subsample_slices(roi_u8, self.cfg.K_SLICES)
-            roi_f32 = roi_u8.astype(np.float32) * (1.0 / 255.0)
-            imgs_roi = _assemble_slice_channels(roi_f32, roi_mask, self._mean, self._std, channel_mode)
-            images = np.concatenate([images, imgs_roi], axis=0)
+            if not self.keep_full_k:
+                roi_u8 = roi_u8[:, idxs]
             slot_mask = np.concatenate([slot_mask, roi_mask], axis=0)
+            slice_pos = np.concatenate([slice_pos, slice_pos], axis=0)
+            if return_u8:
+                images = np.concatenate([vol_u8, roi_u8], axis=0)
+            else:
+                vol_f32 = vol_u8.astype(np.float32) * (1.0 / 255.0)
+                roi_f32 = roi_u8.astype(np.float32) * (1.0 / 255.0)
+                imgs_global = _assemble_slice_channels(vol_f32, slot_mask[:6], self._mean, self._std, channel_mode)
+                imgs_roi = _assemble_slice_channels(roi_f32, roi_mask, self._mean, self._std, channel_mode)
+                images = np.concatenate([imgs_global, imgs_roi], axis=0)
+        else:
+            if return_u8:
+                images = vol_u8
+            else:
+                vol_f32 = vol_u8.astype(np.float32) * (1.0 / 255.0)
+                images = _assemble_slice_channels(vol_f32, slot_mask, self._mean, self._std, channel_mode)
 
         return {
             "study_id": study_id,
-            "images": torch.from_numpy(images),          # (6 or 12, K, 3, H, W)
-            "slot_mask": torch.from_numpy(slot_mask),    # (6 or 12,)
+            "images": torch.from_numpy(images),          # (S, K, H, W) uint8 or (S, K, 3, H, W) f32
+            "slot_mask": torch.from_numpy(slot_mask),    # (S,)
+            "slice_pos": torch.from_numpy(slice_pos),    # (S, K)
         }
 
 
@@ -193,6 +220,24 @@ def load_inference_model(
 # 3. Single-Model & Multi-Model Ensemble Prediction (with Optional Flip TTA)
 # ---------------------------------------------------------------------------
 
+def _mirror_knee_batch(
+    images: torch.Tensor,
+    slice_pos: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """3D-accurate Left <-> Right knee mirror on `(B, S, K, ...)` (works on 5D uint8 & 6D float)."""
+    mirrored = images.clone()
+    pos_flip = slice_pos.clone() if slice_pos is not None else None
+    n_s = mirrored.shape[1]
+    for offset in (0, 6) if n_s == 12 else (0,):
+        # Sagittal slots: reverse slice order along K (dim=2)
+        mirrored[:, offset : offset + 2] = torch.flip(mirrored[:, offset : offset + 2], dims=[2])
+        if pos_flip is not None:
+            pos_flip[:, offset : offset + 2] = 1.0 - torch.flip(pos_flip[:, offset : offset + 2], dims=[2])
+        # Coronal & Axial slots: horizontal flip along W (dim=-1)
+        mirrored[:, offset + 2 : offset + 6] = torch.flip(mirrored[:, offset + 2 : offset + 6], dims=[-1])
+    return mirrored, pos_flip
+
+
 @torch.no_grad()
 def predict_single_model(
     model: torch.nn.Module,
@@ -200,10 +245,18 @@ def predict_single_model(
     device: torch.device | str,
     use_tta: bool = True,
     use_amp: bool = True,
+    use_z_tta: bool = True,
+    k_slices: int | None = None,
 ) -> tuple[list[str], np.ndarray]:
-    """Run inference on `loader` with optional horizontal-flip TTA (averages probabilities)."""
+    """Run inference on `loader` with optional 3D mirror TTA and 2-pass even/odd `z`-TTA.
+
+    When `use_z_tta=True` and `loader` supplies `K_CACHE > k_slices` slices (e.g. 12 cached
+    slices for a `K=6` dual-scale model), evaluates BOTH the even bin `[0,2,4,6,8,10]` and
+    odd bin `[1,3,5,7,9,11]` passes on GPU — covering 100% of cached slices with zero extra I/O.
+    """
     model.eval()
     amp_enabled = use_amp and torch.cuda.is_available() and str(device).startswith("cuda")
+    target_k = int(k_slices) if k_slices is not None else int(getattr(model, "k_slices", 12))
 
     all_sids: list[str] = []
     all_probs: list[np.ndarray] = []
@@ -211,20 +264,46 @@ def predict_single_model(
     for batch in tqdm(loader, desc="Predicting"):
         images = batch["images"].to(device, non_blocking=True)
         slot_mask = batch["slot_mask"].to(device, non_blocking=True)
+        slice_pos = batch["slice_pos"].to(device, non_blocking=True) if "slice_pos" in batch else None
+        k_in = images.shape[2]
+
+        if use_z_tta and k_in > target_k:
+            z_passes: list[list[int]] = [
+                _select_slice_indices(k_in, target_k, z_pass="even"),
+                _select_slice_indices(k_in, target_k, z_pass="odd"),
+            ]
+        elif k_in > target_k:
+            z_passes = [_select_slice_indices(k_in, target_k, stratified=False)]
+        else:
+            z_passes = []
 
         with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
-            logits = model(images, slot_mask, slot_dropout_p=0.0)["logits"]
-            probs = torch.sigmoid(logits.float())
+            if z_passes:
+                prob_accum = None
+                for idxs in z_passes:
+                    idx_t = torch.tensor(idxs, device=images.device, dtype=torch.long)
+                    imgs_p = images.index_select(2, idx_t)
+                    if slice_pos is not None:
+                        pos_p = slice_pos.index_select(2, idx_t)
+                    else:
+                        base_p = idx_t.float() / float(max(1, k_in - 1))
+                        pos_p = base_p.view(1, 1, -1).expand(images.shape[0], images.shape[1], -1).contiguous()
 
-            if use_tta:
-                # 3D-accurate Left <-> Right knee mirror for both single-scale (6) and dual-scale (12) slots
-                mirrored = images.clone()
-                n_s = mirrored.shape[1]
-                for offset in (0, 6) if n_s == 12 else (0,):
-                    mirrored[:, offset : offset + 2] = torch.flip(mirrored[:, offset : offset + 2], dims=[2])
-                    mirrored[:, offset + 2 : offset + 6] = torch.flip(mirrored[:, offset + 2 : offset + 6], dims=[-1])
-                logits_flip = model(mirrored, slot_mask, slot_dropout_p=0.0)["logits"]
-                probs = 0.5 * (probs + torch.sigmoid(logits_flip.float()))
+                    logits = model(imgs_p, slot_mask, slot_dropout_p=0.0, slice_pos=pos_p)["logits"]
+                    p = torch.sigmoid(logits.float())
+                    if use_tta:
+                        mirrored, pos_flip = _mirror_knee_batch(imgs_p, pos_p)
+                        logits_flip = model(mirrored, slot_mask, slot_dropout_p=0.0, slice_pos=pos_flip)["logits"]
+                        p = 0.5 * (p + torch.sigmoid(logits_flip.float()))
+                    prob_accum = p if prob_accum is None else (prob_accum + p)
+                probs = prob_accum / float(len(z_passes))
+            else:
+                logits = model(images, slot_mask, slot_dropout_p=0.0, slice_pos=slice_pos)["logits"]
+                probs = torch.sigmoid(logits.float())
+                if use_tta:
+                    mirrored, pos_flip = _mirror_knee_batch(images, slice_pos)
+                    logits_flip = model(mirrored, slot_mask, slot_dropout_p=0.0, slice_pos=pos_flip)["logits"]
+                    probs = 0.5 * (probs + torch.sigmoid(logits_flip.float()))
 
         all_sids.extend(batch["study_id"])
         all_probs.append(probs.cpu().numpy())
@@ -251,6 +330,7 @@ def predict_ensemble(
     cfg: CFG | None = None,
     weights: list[float] | None = None,
     use_tta: bool = True,
+    use_z_tta: bool = True,
     use_ema: bool = True,
     blend_mode: str = "prob",
     batch_size: int = 4,
@@ -287,7 +367,8 @@ def predict_ensemble(
     blended = np.zeros((len(study_ids), len(base_cfg.LABEL_COLS)), dtype=np.float64)
     for idx, ckpt_path in enumerate(ckpt_paths):
         model, model_cfg = load_inference_model(ckpt_path, device=device, base_cfg=base_cfg, use_ema=use_ema)
-        ds = TestKneeMRIDataset(study_ids, routing_df, series_dir, model_cfg)
+        keep_full_k = bool(use_z_tta and model_cfg.K_SLICES < model_cfg.K_CACHE)
+        ds = TestKneeMRIDataset(study_ids, routing_df, series_dir, model_cfg, keep_full_k=keep_full_k)
         loader = DataLoader(
             ds,
             batch_size=batch_size,
@@ -295,7 +376,14 @@ def predict_ensemble(
             num_workers=num_workers,
             pin_memory=torch.cuda.is_available(),
         )
-        pred_sids, probs = predict_single_model(model, loader, device=device, use_tta=use_tta)
+        pred_sids, probs = predict_single_model(
+            model,
+            loader,
+            device=device,
+            use_tta=use_tta,
+            use_z_tta=use_z_tta,
+            k_slices=model_cfg.K_SLICES,
+        )
         assert pred_sids == study_ids, "StudyInstanceUID ordering mismatch during inference!"
 
         contrib = _rank_normalize(probs) if (blend_mode == "rank" and len(ckpt_paths) > 1) else probs.astype(np.float64)
