@@ -239,6 +239,65 @@ def _mirror_knee_batch(
 
 
 @torch.no_grad()
+def _forward_tta_probs(
+    model: torch.nn.Module,
+    images: torch.Tensor,
+    slot_mask: torch.Tensor,
+    slice_pos: torch.Tensor | None,
+    use_tta: bool,
+    use_z_tta: bool,
+    k_slices: int,
+    amp_enabled: bool,
+) -> torch.Tensor:
+    """Run up to 4-View TTA (even/odd slice bins x original/3D mirror) averaging in logit space.
+
+    Averaging views in logit space preserves relative tail ranking under Macro AUC-ROC better
+    than averaging saturated sigmoids.
+    """
+    k_in = images.shape[2]
+    if use_z_tta and k_in > k_slices:
+        z_passes: list[list[int]] = [
+            _select_slice_indices(k_in, k_slices, z_pass="even"),
+            _select_slice_indices(k_in, k_slices, z_pass="odd"),
+        ]
+    elif k_in > k_slices:
+        z_passes = [_select_slice_indices(k_in, k_slices, stratified=False)]
+    else:
+        z_passes = []
+
+    with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
+        if z_passes:
+            logit_accum = None
+            n_views = 0
+            for idxs in z_passes:
+                idx_t = torch.tensor(idxs, device=images.device, dtype=torch.long)
+                imgs_p = images.index_select(2, idx_t)
+                if slice_pos is not None:
+                    pos_p = slice_pos.index_select(2, idx_t)
+                else:
+                    base_p = idx_t.float() / float(max(1, k_in - 1))
+                    pos_p = base_p.view(1, 1, -1).expand(images.shape[0], images.shape[1], -1).contiguous()
+
+                logits = model(imgs_p, slot_mask, slot_dropout_p=0.0, slice_pos=pos_p)["logits"].float()
+                logit_accum = logits if logit_accum is None else (logit_accum + logits)
+                n_views += 1
+
+                if use_tta:
+                    mirrored, pos_flip = _mirror_knee_batch(imgs_p, pos_p)
+                    logits_flip = model(mirrored, slot_mask, slot_dropout_p=0.0, slice_pos=pos_flip)["logits"].float()
+                    logit_accum = logit_accum + logits_flip
+                    n_views += 1
+            return torch.sigmoid(logit_accum / float(n_views))
+
+        logits = model(images, slot_mask, slot_dropout_p=0.0, slice_pos=slice_pos)["logits"].float()
+        if use_tta:
+            mirrored, pos_flip = _mirror_knee_batch(images, slice_pos)
+            logits_flip = model(mirrored, slot_mask, slot_dropout_p=0.0, slice_pos=pos_flip)["logits"].float()
+            logits = 0.5 * (logits + logits_flip)
+        return torch.sigmoid(logits)
+
+
+@torch.no_grad()
 def predict_single_model(
     model: torch.nn.Module,
     loader: DataLoader,
@@ -248,12 +307,7 @@ def predict_single_model(
     use_z_tta: bool = True,
     k_slices: int | None = None,
 ) -> tuple[list[str], np.ndarray]:
-    """Run inference on `loader` with optional 3D mirror TTA and 2-pass even/odd `z`-TTA.
-
-    When `use_z_tta=True` and `loader` supplies `K_CACHE > k_slices` slices (e.g. 12 cached
-    slices for a `K=6` dual-scale model), evaluates BOTH the even bin `[0,2,4,6,8,10]` and
-    odd bin `[1,3,5,7,9,11]` passes on GPU — covering 100% of cached slices with zero extra I/O.
-    """
+    """Run inference on `loader` with optional 3D mirror TTA and 2-pass even/odd `z`-TTA (4-view)."""
     model.eval()
     amp_enabled = use_amp and torch.cuda.is_available() and str(device).startswith("cuda")
     target_k = int(k_slices) if k_slices is not None else int(getattr(model, "k_slices", 12))
@@ -265,50 +319,121 @@ def predict_single_model(
         images = batch["images"].to(device, non_blocking=True)
         slot_mask = batch["slot_mask"].to(device, non_blocking=True)
         slice_pos = batch["slice_pos"].to(device, non_blocking=True) if "slice_pos" in batch else None
-        k_in = images.shape[2]
 
-        if use_z_tta and k_in > target_k:
-            z_passes: list[list[int]] = [
-                _select_slice_indices(k_in, target_k, z_pass="even"),
-                _select_slice_indices(k_in, target_k, z_pass="odd"),
-            ]
-        elif k_in > target_k:
-            z_passes = [_select_slice_indices(k_in, target_k, stratified=False)]
-        else:
-            z_passes = []
-
-        with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
-            if z_passes:
-                prob_accum = None
-                for idxs in z_passes:
-                    idx_t = torch.tensor(idxs, device=images.device, dtype=torch.long)
-                    imgs_p = images.index_select(2, idx_t)
-                    if slice_pos is not None:
-                        pos_p = slice_pos.index_select(2, idx_t)
-                    else:
-                        base_p = idx_t.float() / float(max(1, k_in - 1))
-                        pos_p = base_p.view(1, 1, -1).expand(images.shape[0], images.shape[1], -1).contiguous()
-
-                    logits = model(imgs_p, slot_mask, slot_dropout_p=0.0, slice_pos=pos_p)["logits"]
-                    p = torch.sigmoid(logits.float())
-                    if use_tta:
-                        mirrored, pos_flip = _mirror_knee_batch(imgs_p, pos_p)
-                        logits_flip = model(mirrored, slot_mask, slot_dropout_p=0.0, slice_pos=pos_flip)["logits"]
-                        p = 0.5 * (p + torch.sigmoid(logits_flip.float()))
-                    prob_accum = p if prob_accum is None else (prob_accum + p)
-                probs = prob_accum / float(len(z_passes))
-            else:
-                logits = model(images, slot_mask, slot_dropout_p=0.0, slice_pos=slice_pos)["logits"]
-                probs = torch.sigmoid(logits.float())
-                if use_tta:
-                    mirrored, pos_flip = _mirror_knee_batch(images, slice_pos)
-                    logits_flip = model(mirrored, slot_mask, slot_dropout_p=0.0, slice_pos=pos_flip)["logits"]
-                    probs = 0.5 * (probs + torch.sigmoid(logits_flip.float()))
-
+        probs = _forward_tta_probs(
+            model=model,
+            images=images,
+            slot_mask=slot_mask,
+            slice_pos=slice_pos,
+            use_tta=use_tta,
+            use_z_tta=use_z_tta,
+            k_slices=target_k,
+            amp_enabled=amp_enabled,
+        )
         all_sids.extend(batch["study_id"])
         all_probs.append(probs.cpu().numpy())
 
     return all_sids, np.concatenate(all_probs, axis=0)
+
+
+@torch.no_grad()
+def predict_multi_model_shared_io(
+    named_ckpt_paths: dict[str, Path | str],
+    test_df: pd.DataFrame,
+    test_series_df: pd.DataFrame,
+    series_dir: Path,
+    device: torch.device | str,
+    base_cfg: CFG | None = None,
+    use_tta: bool = True,
+    use_z_tta: bool = True,
+    use_ema: bool = True,
+    use_amp: bool = True,
+    batch_size: int = 4,
+    num_workers: int = 2,
+) -> tuple[list[str], dict[str, np.ndarray]]:
+    """Decode each test study ONCE and run all compatible models on the same GPU batch (~3x faster!).
+
+    Automatically groups checkpoints by input representation `(USE_DUAL_SCALE, TARGET_FOV_MM,
+    INPUT_SIZE, K_CACHE)` so all dual-scale 180mm+110mm models share a single DICOM pass.
+    Returns `(study_ids, {model_name: probs_(N, 12)})` ready for `apply_ensemble_config(...)`.
+    """
+    assert len(named_ckpt_paths) > 0, "Provide at least one named checkpoint"
+    ref_cfg = base_cfg or CFG()
+    amp_enabled = use_amp and torch.cuda.is_available() and str(device).startswith("cuda")
+
+    # 1. Geometrically sort test series once
+    routing_df = build_series_routing_table(
+        test_series_df,
+        series_dir,
+        cache_path=None,
+        max_workers=4,
+    )
+    study_ids = test_df["StudyInstanceUID"].tolist()
+
+    # 2. Load models & group by input-tensor compatibility so identical inputs share 1 DICOM pass
+    groups: dict[tuple[bool, float, int, int], list[tuple[str, torch.nn.Module, CFG]]] = {}
+    for name, ckpt_path in named_ckpt_paths.items():
+        model, m_cfg = load_inference_model(ckpt_path, device=device, base_cfg=ref_cfg, use_ema=use_ema)
+        key = (
+            bool(getattr(m_cfg, "USE_DUAL_SCALE", False)),
+            float(round(m_cfg.TARGET_FOV_MM, 1)),
+            int(m_cfg.INPUT_SIZE),
+            int(m_cfg.K_CACHE),
+        )
+        groups.setdefault(key, []).append((name, model, m_cfg))
+
+    probs_by_model: dict[str, np.ndarray] = {}
+    for key, members in groups.items():
+        group_names = [m[0] for m in members]
+        rep_cfg = members[0][2]
+        keep_full_k = bool(use_z_tta and any(m[2].K_SLICES < m[2].K_CACHE for m in members))
+        print(
+            f"[predict_multi_model_shared_io] Shared DICOM pass for {group_names} "
+            f"(dual_scale={key[0]}, fov={key[1]}mm, keep_full_k={keep_full_k}, 4-view TTA={use_tta and keep_full_k})"
+        )
+
+        ds = TestKneeMRIDataset(study_ids, routing_df, series_dir, rep_cfg, keep_full_k=keep_full_k)
+        loader = DataLoader(
+            ds,
+            batch_size=batch_size,
+            shuffle=False,
+            num_workers=num_workers,
+            pin_memory=torch.cuda.is_available(),
+        )
+
+        group_sids: list[str] = []
+        accum: dict[str, list[np.ndarray]] = {n: [] for n in group_names}
+
+        for batch in tqdm(loader, desc=f"Shared Inference ({len(members)} models)"):
+            images = batch["images"].to(device, non_blocking=True)
+            slot_mask = batch["slot_mask"].to(device, non_blocking=True)
+            slice_pos = batch["slice_pos"].to(device, non_blocking=True) if "slice_pos" in batch else None
+            group_sids.extend(batch["study_id"])
+
+            for name, model, m_cfg in members:
+                p = _forward_tta_probs(
+                    model=model,
+                    images=images,
+                    slot_mask=slot_mask,
+                    slice_pos=slice_pos,
+                    use_tta=use_tta,
+                    use_z_tta=use_z_tta,
+                    k_slices=m_cfg.K_SLICES,
+                    amp_enabled=amp_enabled,
+                )
+                accum[name].append(p.cpu().numpy())
+
+        assert group_sids == study_ids, "StudyInstanceUID ordering mismatch during shared inference!"
+        for name in group_names:
+            probs_by_model[name] = np.concatenate(accum[name], axis=0)
+
+        for _, model, _ in members:
+            del model
+        del loader, ds
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    return study_ids, probs_by_model
 
 
 def _rank_normalize(probs: np.ndarray) -> np.ndarray:
