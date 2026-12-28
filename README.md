@@ -1,59 +1,83 @@
-# RSNA 2026 Knee Abnormality Detection (v2)
+# RSNA 2026 Knee Abnormality Detection (v4.2)
 
-Clean, modular research codebase for late-submission iteration on the **RSNA 2026 Knee Abnormality Detection** challenge (12 binary knee-MRI findings, macro AUC-ROC).
+Modular research codebase (`KD-git-code/knee-rsna`) for late-submission iteration on the **RSNA 2026 Knee Abnormality Detection** challenge (**12 binary knee-MRI findings**, evaluated by **Macro AUC-ROC**).
+
+## Current Milestone (Fold-0 3-Family Calibrated Ensemble)
+
+| Model / Ensemble (Fold 0, Dual-Scale `180mm + 110mm`) | `weak_val` AUC | `gold_val` AUC | Public LB | Private LB |
+| :--- | :---: | :---: | :---: | :---: |
+| `02` DINOv3-Small (v2 baseline) | `0.7999` | `0.7578` | `0.819` | `0.791` |
+| `05` DINOv3-Small + BGE-M3 Contrastive | `0.8111` | `0.7519` | `0.827` | `0.790` |
+| `v4.1` DINOv3-Small (`slot_concat` + `gray3`) | `0.8157` | `0.8211` | — | — |
+| `v4.1` ResNet50d (`slot_concat` + `gray3` + MixUp + 6× gold) | `0.8497` | `0.8838` | — | — |
+| `v4.1` ConvNeXt-Small (`slot_concat` + `gray3` + MixUp + 6× gold) | `0.8581` | `0.8885` | — | — |
+| **`v4.2` Calibrated 3-Family Ensemble + 4-View TTA (`08`)** | **`0.8663` *(nested CV)* / `0.8738`** | **`0.8930`** | **`0.906`** | **`0.884`** |
 
 ## Repository Layout
 
 ```text
 RSNA/
-├── README.md                         # Project overview & daily sync workflow
-├── .gitignore
-├── scripts/
-│   └── sync_kaggle_code.ps1          # One-command sync of src/ -> Kaggle Dataset (rsna-knee-code)
-├── src/                              # Modular Python package imported on Kaggle
-│   ├── __init__.py
-│   ├── config.py                     # Central configuration & path auto-detection
-│   ├── preprocess.py                 # [Next] Anatomically sorted DICOM -> uint8 slice cache
-│   ├── labels.py                     # [Next] Unified gold + calibrated weak labels
-│   ├── dataset.py                    # [Next] Fast Dataset reading cached uint8 + 2.5D triplets
-│   ├── model.py                      # [Next] DINOv3 + LoRA + pos/slot embeds + per-label attention
-│   ├── losses.py                     # [Next] Masked BCE + calibrated pos_weight (+ optional contrastive)
-│   ├── train.py                      # [Next] Training loop, AMP, checkpointing, W&B logging
-│   ├── eval.py                       # [Next] 5-fold gold CV, weak-val split, diagnostic plots
-│   └── infer.py                      # [Next] Offline test_series inference -> submission.csv
-├── notebooks/                        # Thin Kaggle runner notebooks (5-10 cells each)
-│   ├── 01_prep_and_cache.ipynb       # [Next] Runs once -> saves preprocessed cache as Kaggle Dataset
-│   ├── 02_train_and_eval.ipynb       # [Next] Fast training & ablations using cached dataset
-│   └── 03_offline_submit.ipynb       # [Next] Internet-OFF inference -> submission.csv
+├── README.md                         # Project overview, benchmark table & VICTUS workflow
+├── AGENTS.md                         # Non-negotiable engineering invariants
+├── .mlbridge.toml                    # Kaggle code-sync & output-pull config (krishnealdutta/rsna-knee-code)
+├── .pre-commit-config.yaml           # prek hooks (ruff, nbstripout, large-file guard)
+├── ruff.toml                         # ML-tuned Ruff linter rules
+├── src/                              # Modular Python package (single source of truth)
+│   ├── config.py                     # Central config & local/Kaggle path auto-detection
+│   ├── preprocess.py                 # Geometric DICOM sorting -> uint8 slice cache
+│   ├── labels.py                     # Unified gold + calibrated weak labels & 5-fold splits
+│   ├── dataset.py                    # uint8 GPU-norm Dataset, stratified z-sampling, 6x gold oversample
+│   ├── model.py                      # ViT+LoRA / CNN + SlotMaxAttnPool + SlotConcatClassifier
+│   ├── losses.py                     # Masked BCE, Focal-Tversky, ASL, QueuedInfoNCE
+│   ├── text_embeds.py                # BAAI/bge-m3 multilingual report embeddings
+│   ├── train.py                      # CUDAPrefetcher, 3D MixUp, 3-tier LLRD, EMA (weights+BN), W&B
+│   ├── eval.py                       # Dual gold/weak evaluation, bootstrap CIs, slot-gate heatmaps
+│   ├── ensemble.py                   # Per-class temperature scaling & 5-fold nested-CV blending
+│   └── infer.py                      # Internet-OFF shared-IO 4-View TTA inference & validation
+├── notebooks/                        # Thin Kaggle runner notebooks (01..08_*.ipynb)
+│   ├── 01_prep_and_cache.ipynb       # 180mm global uint8 cache
+│   ├── 01b_prep_roi110_cache.ipynb   # 110mm zoomed joint ROI uint8 cache
+│   ├── 02_train_and_eval.ipynb       # v2 baseline trainer
+│   ├── 03_offline_submit.ipynb       # Single-model offline submission
+│   ├── 04_text_embeddings.ipynb      # BGE-M3 report embeddings
+│   ├── 05_train_contrastive.ipynb    # Contrastive alignment ablation
+│   ├── 06_train_roi_contrastive.ipynb # Retired ROI ablation
+│   ├── 07_train_backbone.ipynb       # Multi-backbone v4.1 trainer (ResNet50d/ConvNeXt/DINOv3)
+│   └── 08_ensemble_submit.ipynb      # Internet-OFF calibrated ensemble + 4-View TTA submission
 ├── data/
-│   └── weak_labels_raw.jsonl         # Local Qwen3-8B extractions (4,349 non-gold studies)
-├── docs/
-│   ├── work_till_now.md              # Historical knowledge base (EDA, Runs A-C, papers)
-│   └── architecture_plan.md          # Master v2 technical plan & design decisions
-└── archive/
-    └── RSNA_Knee_Abnormality.ipynb   # Original EDA & Run A-C notebook (read-only archive)
+│   └── weak_labels_raw.jsonl         # Qwen3-8B extractions (4,349 non-gold studies)
+├── docs/                             # work_till_now.md, architecture_plan.md
+├── scripts/                          # Legacy sync_kaggle_code.ps1 (superseded by mlbridge)
+└── archive/                          # Read-only v1 notebook (0.7554 val macro AUC)
 ```
 
-## Single-Source-of-Truth Workflow
+## Standardized VICTUS Workflow (`uv` + `ruff` + `gsw` + `mlbridge` + `devctl`)
 
-- **GitHub (`KD-git-code/knee-rsna`)** tracks all code, docs, and notebook versions.
-- **Kaggle Dataset (`krishnealdutta/rsna-knee-code`)** delivers `src/` into Kaggle notebooks (works with **Internet ON or OFF**).
+Follow the `kaggle-ml-loop` skill for every iteration:
 
-### Daily Loop
-1. Edit/review `.py` modules locally in `src/`.
-2. Commit & push to GitHub:
+1. **Pre-push local gate:**
    ```powershell
-   git add .
+   ruff check src          # Static check (configured via ruff.toml)
+   gsw status              # Verify personal identity (KD-git-code)
+   ```
+2. **Sync `src/` & `notebooks/` to Kaggle via `mlbridge`** (replaces `scripts/sync_kaggle_code.ps1`):
+   ```powershell
+   mlbridge push --dry-run
+   mlbridge push -m "Concise summary of change"
+   ```
+3. **Pull finished Kaggle outputs into `models/`** (never into `Downloads/`):
+   ```powershell
+   mlbridge pull <kaggle-user>/<kernel-slug> --tag <experiment-tag>
+   mlbridge history
+   ```
+4. **Commit cleanly (`prek` + `nbstripout`):**
+   ```powershell
+   git add src/ notebooks/
    git commit -m "describe change"
    git push -u origin main
    ```
-3. Push `src/` to your Kaggle code dataset:
+5. **Project & environment health (`devctl`):**
    ```powershell
-   .\scripts\sync_kaggle_code.ps1 -Message "describe change"
-   ```
-4. In Kaggle (`rsna-knee-01-prep-cache` or training/submission notebooks), attach `rsna-knee-code` and import cleanly:
-   ```python
-   import sys
-   sys.path.insert(0, "/kaggle/input/rsna-knee-code")
-   from src.config import CFG
+   devctl doctor
+   devctl list
    ```

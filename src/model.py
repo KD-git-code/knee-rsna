@@ -21,20 +21,22 @@ from __future__ import annotations
 
 import timm
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
 from src.config import CFG
-
 
 # ---------------------------------------------------------------------------
 # 1. Custom Lightweight LoRA (No `peft` Dependency)
 # ---------------------------------------------------------------------------
 
+
 class LoRALinear(nn.Module):
     """Frozen `nn.Linear` wrapped with a trainable low-rank residual adapter."""
 
-    def __init__(self, base_linear: nn.Linear, r: int = 16, alpha: int = 32, dropout: float = 0.1) -> None:
+    def __init__(
+        self, base_linear: nn.Linear, r: int = 16, alpha: int = 32, dropout: float = 0.1
+    ) -> None:
         super().__init__()
         self.base = base_linear
         for p in self.base.parameters():
@@ -66,13 +68,21 @@ def inject_lora(
             setattr(module, name, LoRALinear(child, r=r, alpha=alpha, dropout=dropout))
             _wrapped.append(name)
         else:
-            inject_lora(child, r=r, alpha=alpha, dropout=dropout, target_substrings=target_substrings, _wrapped=_wrapped)
+            inject_lora(
+                child,
+                r=r,
+                alpha=alpha,
+                dropout=dropout,
+                target_substrings=target_substrings,
+                _wrapped=_wrapped,
+            )
     return module, _wrapped
 
 
 # ---------------------------------------------------------------------------
 # 2. Inception-Style Multi-ROI Spatial Pooling (Global + Joint + Lesion ROI)
 # ---------------------------------------------------------------------------
+
 
 class MultiROISpatialPool(nn.Module):
     """Parallel Inception-style ROI pooling over a 2D spatial feature map `(N, D, H, W)`.
@@ -126,6 +136,7 @@ class MultiROISpatialPool(nn.Module):
 # ---------------------------------------------------------------------------
 # 3. Per-Label Query Self-Attention + Cross-Attention Block
 # ---------------------------------------------------------------------------
+
 
 class LabelCrossAttentionBlock(nn.Module):
     """Transformer-decoder layer: optional 12-query self-attention -> cross-attention to 72 tokens -> FFN."""
@@ -186,7 +197,9 @@ class LabelCrossAttentionBlock(nn.Module):
         q = self.norm_q(queries)
         kv = self.norm_kv(tokens)
         attn_out, attn_weights = self.cross_attn(
-            q, kv, kv,
+            q,
+            kv,
+            kv,
             key_padding_mask=key_padding_mask,
             need_weights=True,
             average_attn_weights=True,
@@ -218,6 +231,7 @@ class ClasswiseDropout(nn.Module):
 # 3b. Hierarchical Per-Slot Pooling (Max + Gated Attention) + Concatenated Slot Fusion
 # ---------------------------------------------------------------------------
 
+
 class SlotMaxAttnPool(nn.Module):
     """Pools `K` slices within each slot via parallel Max + Gated-Attention (Ilse et al. 2018).
 
@@ -229,7 +243,9 @@ class SlotMaxAttnPool(nn.Module):
         mass and starving `Sagittal_std` / `Sagittal_fs`.
     """
 
-    def __init__(self, in_dim: int, slot_dim: int = 128, attn_hidden: int = 128, dropout: float = 0.1) -> None:
+    def __init__(
+        self, in_dim: int, slot_dim: int = 128, attn_hidden: int = 128, dropout: float = 0.1
+    ) -> None:
         super().__init__()
         self.attn_v = nn.Linear(in_dim, attn_hidden)
         self.attn_u = nn.Linear(in_dim, attn_hidden)
@@ -327,7 +343,9 @@ class SlotConcatClassifier(nn.Module):
         valid = (eff_slot_mask > 0.5).unsqueeze(-1)  # (B, S, 1)
 
         # Replace missing/dropped slots with learned missing-slot tokens
-        slots_filled = torch.where(valid, slot_vecs, self.missing_slot_embed[:, :S, :].expand(B, -1, -1))
+        slots_filled = torch.where(
+            valid, slot_vecs, self.missing_slot_embed[:, :S, :].expand(B, -1, -1)
+        )
 
         # Non-competing sigmoid gate per finding & slot: (B, L, S)
         raw_gates = torch.sigmoid(self.slot_gate_proj(slots_filled)).transpose(1, 2)  # (B, L, S)
@@ -339,8 +357,12 @@ class SlotConcatClassifier(nn.Module):
         cross_ctx = self.mixer_norm(self.cross_slot_mixer(flat_slots))  # (B, D)
 
         # Per-label gated concatenated slot features: (B, L, S*D)
-        gated_slots = (slots_filled.unsqueeze(1) * slot_gates.unsqueeze(-1)).reshape(B, self.n_labels, S * D)
-        per_label_feats = torch.cat([gated_slots, cross_ctx.unsqueeze(1).expand(B, self.n_labels, D)], dim=-1)
+        gated_slots = (slots_filled.unsqueeze(1) * slot_gates.unsqueeze(-1)).reshape(
+            B, self.n_labels, S * D
+        )
+        per_label_feats = torch.cat(
+            [gated_slots, cross_ctx.unsqueeze(1).expand(B, self.n_labels, D)], dim=-1
+        )
         per_label_feats = self.head_drop(self.head_norm(per_label_feats))
 
         logits = torch.einsum("bld,ld->bl", per_label_feats, self.head_weight) + self.head_bias
@@ -358,6 +380,7 @@ class SlotConcatClassifier(nn.Module):
 # 4. Main v2 Knee MRI Model
 # ---------------------------------------------------------------------------
 
+
 class KneeMRIModelV2(nn.Module):
     """Backbone (DINOv3+LoRA or Full CNN) -> Bottleneck -> (opt BiGRU) -> 12-Query Cross-Attention."""
 
@@ -373,7 +396,9 @@ class KneeMRIModelV2(nn.Module):
         self.use_bigru = getattr(cfg, "USE_BIGRU", False)
         self.use_dual_scale = getattr(cfg, "USE_DUAL_SCALE", False)
         self.scale_dropout_p = float(getattr(cfg, "SCALE_DROPOUT_P", 0.15))
-        self.pool_mode = getattr(cfg, "POOL_MODE", "slot_concat")  # "slot_concat" (v4) | "cross_attn" (legacy v2/v3)
+        self.pool_mode = getattr(
+            cfg, "POOL_MODE", "slot_concat"
+        )  # "slot_concat" (v4) | "cross_attn" (legacy v2/v3)
         self.input_channel_mode = getattr(cfg, "INPUT_CHANNEL_MODE", "gray3")
         self.n_total_slots = self.n_slots * (2 if self.use_dual_scale else 1)
 
@@ -491,6 +516,9 @@ class KneeMRIModelV2(nn.Module):
         )
 
         # Optional contrastive projection heads (only instantiated when toggled ON)
+        self.use_greenrfm_shared_head = bool(
+            self.use_contrastive and getattr(cfg, "USE_GREENRFM_SHARED_HEAD", False)
+        )
         if self.use_contrastive:
             contra_dim = min(256, study_dim)
             self.img_proj = nn.Sequential(
@@ -501,9 +529,14 @@ class KneeMRIModelV2(nn.Module):
                 nn.LayerNorm(cfg.TEXT_EMBED_DIM),
                 nn.Linear(cfg.TEXT_EMBED_DIM, contra_dim),
             )
+            # GreenRFM Principle U+T: shared 12-label diagnostic anchor WITHOUT L2-norm
+            self.shared_cls_head: nn.Module | None = (
+                nn.Linear(contra_dim, self.n_labels) if self.use_greenrfm_shared_head else None
+            )
         else:
             self.img_proj = None
             self.text_proj = None
+            self.shared_cls_head = None
         self.study_dim = study_dim
 
     @torch.no_grad()
@@ -511,7 +544,9 @@ class KneeMRIModelV2(nn.Module):
         """Initialize classifier biases to `log(p / (1 - p))` so Epoch 1 Step 0 starts calibrated."""
         p = prevalences.float().clamp(min=1e-4, max=1.0 - 1e-4)
         prior_logits = torch.log(p / (1.0 - p))
-        self.head_bias.data.copy_(prior_logits.to(device=self.head_bias.device, dtype=self.head_bias.dtype))
+        self.head_bias.data.copy_(
+            prior_logits.to(device=self.head_bias.device, dtype=self.head_bias.dtype)
+        )
 
     def _extract_slice_vectors(self, flat_imgs: torch.Tensor) -> torch.Tensor:
         """Run backbone on `(N, 3, H, W)` -> `(N, D)`, optionally via Multi-ROI spatial pooling."""
@@ -527,7 +562,7 @@ class KneeMRIModelV2(nn.Module):
         n_prefix = int(getattr(self.backbone, "num_prefix_tokens", 1))
         patch_tokens = feats[:, n_prefix:, :]
         N, num_patches, D = patch_tokens.shape
-        grid = int(round(num_patches ** 0.5))
+        grid = int(round(num_patches**0.5))
         if grid * grid != num_patches:
             # Fallback if a non-square patch grid is encountered
             return self.backbone.forward_head(feats, pre_logits=True)
@@ -572,7 +607,9 @@ class KneeMRIModelV2(nn.Module):
             B = eff.shape[0]
             rand = torch.rand((B, 1), device=eff.device)
             drop_global = (rand < (self.scale_dropout_p * 0.5)).to(eff.dtype)
-            drop_roi = ((rand >= (self.scale_dropout_p * 0.5)) & (rand < self.scale_dropout_p)).to(eff.dtype)
+            drop_roi = ((rand >= (self.scale_dropout_p * 0.5)) & (rand < self.scale_dropout_p)).to(
+                eff.dtype
+            )
             scale_keep = torch.cat(
                 [
                     (1.0 - drop_global).expand(B, self.n_slots),
@@ -600,7 +637,9 @@ class KneeMRIModelV2(nn.Module):
 
         from src.dataset import prepare_images_on_device
 
-        target_dtype = torch.float16 if (images.is_cuda and torch.is_autocast_enabled()) else torch.float32
+        target_dtype = (
+            torch.float16 if (images.is_cuda and torch.is_autocast_enabled()) else torch.float32
+        )
         return prepare_images_on_device(
             images=images,
             slot_mask=slot_mask,
@@ -630,7 +669,9 @@ class KneeMRIModelV2(nn.Module):
         if k_param <= 1:
             return emb.view(1, 1, 1, -1).expand(slice_pos.shape[0], slice_pos.shape[1], K, -1)
 
-        coords = slice_pos.to(device=emb.device, dtype=torch.float32).clamp(0.0, 1.0) * float(k_param - 1)
+        coords = slice_pos.to(device=emb.device, dtype=torch.float32).clamp(0.0, 1.0) * float(
+            k_param - 1
+        )
         idx_lo = coords.floor().long().clamp(0, k_param - 1)
         idx_hi = coords.ceil().long().clamp(0, k_param - 1)
         alpha = (coords - idx_lo.float()).to(dtype=dtype).unsqueeze(-1)  # (B, S, K, 1)
@@ -656,7 +697,12 @@ class KneeMRIModelV2(nn.Module):
         # 2. Add continuous/interpolated slice positional embedding (+ optional BiGRU if enabled)
         pos_emb = self._interpolate_slice_pos_embed(K, slice_pos, dtype=slice_feats.dtype)
         x = slice_feats + pos_emb
-        if self.use_bigru and self.slice_gru is not None and self.gru_norm is not None and self.gru_drop is not None:
+        if (
+            self.use_bigru
+            and self.slice_gru is not None
+            and self.gru_norm is not None
+            and self.gru_drop is not None
+        ):
             x_flat = x.reshape(B * S, K, self.embed_dim)
             self.slice_gru.flatten_parameters()
             gru_out, _ = self.slice_gru(x_flat)
@@ -673,10 +719,16 @@ class KneeMRIModelV2(nn.Module):
 
         eff_slot_mask = self._apply_slot_dropout(slot_mask, slot_dropout_p)
 
-        if self.pool_mode == "slot_concat" and self.slot_pool_v4 is not None and self.slot_concat_head is not None:
+        if (
+            self.pool_mode == "slot_concat"
+            and self.slot_pool_v4 is not None
+            and self.slot_concat_head is not None
+        ):
             # v4 Hierarchical Per-Slot Max+Gated-Attn -> Non-competing Concatenated Slot Classifier
             slot_vecs, slice_weights = self.slot_pool_v4(x)  # (B, S, slot_dim), (B, S, K)
-            logits, attn_map, study_embed = self.slot_concat_head(slot_vecs, eff_slot_mask, slice_weights)
+            logits, attn_map, study_embed = self.slot_concat_head(
+                slot_vecs, eff_slot_mask, slice_weights
+            )
         else:
             # Legacy v2/v3 flat Cross-Attention over all S*K tokens
             tokens = x.reshape(B, S * K, self.embed_dim)
@@ -697,41 +749,76 @@ class KneeMRIModelV2(nn.Module):
         aux_logit = self.aux_any_abnormal(study_embed).squeeze(-1)
 
         out: dict[str, torch.Tensor] = {
-            "logits": logits,             # (B, 12)
-            "aux_logit": aux_logit,       # (B,)
-            "attn_weights": attn_map,     # (B, 12, S, K)
-            "study_embed": study_embed,   # (B, study_dim)
+            "logits": logits,  # (B, 12)
+            "aux_logit": aux_logit,  # (B,)
+            "attn_weights": attn_map,  # (B, 12, S, K)
+            "study_embed": study_embed,  # (B, study_dim)
         }
         if self.use_contrastive and self.img_proj is not None:
-            out["img_proj"] = self.img_proj(study_embed)
+            img_p = self.img_proj(study_embed)
+            out["img_proj"] = img_p
+            if self.use_greenrfm_shared_head and self.shared_cls_head is not None:
+                out["shared_img_logits"] = self.shared_cls_head(img_p)
         return out
 
+    def encode_text_greenrfm(
+        self, text_embed: torch.Tensor
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Project report embeddings and (when GreenRFM shared head is ON) return shared diagnostic logits."""
+        if not self.use_contrastive or self.text_proj is None:
+            return None, None
+        t_proj = self.text_proj(text_embed)
+        t_logits = (
+            self.shared_cls_head(t_proj)
+            if (self.use_greenrfm_shared_head and self.shared_cls_head is not None)
+            else None
+        )
+        return t_proj, t_logits
+
 
 # ---------------------------------------------------------------------------
-# 4. Single Model-Construction Entry Point (Supports ViT+LoRA & CNN Fine-Tuning)
+# 4. Single Model-Construction Entry Point (Supports ViT+LoRA & CNN/Swin Fine-Tuning)
 # ---------------------------------------------------------------------------
 
-_CNN_HINTS = ("convnext", "resnet", "resnext", "seresnext", "densenet", "efficientnet", "regnet")
+_CNN_HINTS = (
+    "convnext",
+    "resnet",
+    "resnext",
+    "seresnext",
+    "densenet",
+    "efficientnet",
+    "regnet",
+    "swin",
+    "caformer",
+)
 
 
 def _unfreeze_cnn_stages(backbone: nn.Module, unfreeze_stages: int = 2) -> int:
-    """Unfreeze the last `unfreeze_stages` stages of a timm CNN (`-1` = unfreeze all)."""
+    """Unfreeze the last `unfreeze_stages` stages of a timm CNN / Swin (`-1` = unfreeze all)."""
     if unfreeze_stages < 0:
         for p in backbone.parameters():
             p.requires_grad = True
         return sum(p.numel() for p in backbone.parameters() if p.requires_grad)
 
-    # ConvNeXt uses `stages` (0..3); ResNet/SEResNeXt uses `layer1..layer4`
+    # ConvNeXt uses `stages` (0..3); Swin uses `layers` (0..3); ResNet/SEResNeXt uses `layer1..layer4`
     stage_prefixes: list[str] = []
     if hasattr(backbone, "stages"):
         n_stages = len(backbone.stages)
-        stage_prefixes = [f"stages.{i}." for i in range(max(0, n_stages - unfreeze_stages), n_stages)]
+        stage_prefixes = [
+            f"stages.{i}." for i in range(max(0, n_stages - unfreeze_stages), n_stages)
+        ]
         stage_prefixes.extend(["norm_pre.", "head."])
+    elif hasattr(backbone, "layers"):
+        n_layers = len(backbone.layers)
+        stage_prefixes = [
+            f"layers.{i}." for i in range(max(0, n_layers - unfreeze_stages), n_layers)
+        ]
+        stage_prefixes.extend(["norm.", "head."])
     elif hasattr(backbone, "layer4"):
         all_layers = ["layer1.", "layer2.", "layer3.", "layer4."]
         stage_prefixes = all_layers[max(0, 4 - unfreeze_stages) :]
     else:
-        # Unknown CNN layout: unfreeze all parameters safely
+        # Unknown layout: unfreeze all parameters safely
         for p in backbone.parameters():
             p.requires_grad = True
         return sum(p.numel() for p in backbone.parameters() if p.requires_grad)

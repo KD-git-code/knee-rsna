@@ -16,11 +16,11 @@ Key v2 fixes over the v1 notebook:
 
 from __future__ import annotations
 
+import io
 import json
 import os
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
-import io
 import zipfile
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
@@ -32,10 +32,10 @@ from tqdm.auto import tqdm
 
 from src.config import CFG
 
-
 # ---------------------------------------------------------------------------
 # 1. Geometric DICOM Slice Sorting
 # ---------------------------------------------------------------------------
+
 
 def _slice_sort_key(dcm_path: Path) -> tuple[int, float, str]:
     """Read minimal DICOM headers to compute a deterministic anatomical sort key.
@@ -83,6 +83,7 @@ def sort_dicom_files(series_dir: Path) -> list[Path]:
 # ---------------------------------------------------------------------------
 # 2. Series Routing Table (Anatomical Plane x Fluid_Sensitive -> 6 Slots)
 # ---------------------------------------------------------------------------
+
 
 def _route_one_series(args: tuple[str, str, str, int, str]) -> dict[str, Any] | None:
     """Worker helper to inspect and anatomically sort a single DICOM series."""
@@ -161,7 +162,9 @@ def build_series_routing_table(
     if workers > 1 and len(tasks) > 16:
         with ThreadPoolExecutor(max_workers=workers) as ex:
             futures = [ex.submit(_route_one_series, t) for t in tasks]
-            for fut in tqdm(as_completed(futures), total=len(futures), desc="Routing & sorting series"):
+            for fut in tqdm(
+                as_completed(futures), total=len(futures), desc="Routing & sorting series"
+            ):
                 res = fut.result()
                 if res is not None:
                     records.append(res)
@@ -182,7 +185,10 @@ def build_series_routing_table(
 # 3. Slice-Level Normalization, Physical-FOV Resize, and Trimmed Sampling
 # ---------------------------------------------------------------------------
 
-def center_crop_or_pad(arr: np.ndarray, target_h: int, target_w: int, pad_value: float = 0.0) -> np.ndarray:
+
+def center_crop_or_pad(
+    arr: np.ndarray, target_h: int, target_w: int, pad_value: float = 0.0
+) -> np.ndarray:
     """Center-pad or center-crop a 2D image to `(target_h, target_w)`."""
     h, w = arr.shape
     pad_h = max(0, target_h - h)
@@ -239,7 +245,9 @@ def load_slice_uint8(
 
     lo, hi = np.percentile(arr, [1, 99])
     arr = np.clip((arr - lo) / (hi - lo + 1e-6), 0.0, 1.0)
-    resized = physical_aware_resize(arr, pixel_spacing, target_fov_mm=target_fov_mm, target_px=target_px)
+    resized = physical_aware_resize(
+        arr, pixel_spacing, target_fov_mm=target_fov_mm, target_px=target_px
+    )
     return np.clip(np.round(resized * 255.0), 0, 255).astype(np.uint8)
 
 
@@ -292,10 +300,19 @@ def sample_trimmed_indices(n_slices: int, k: int = 12, trim_frac: float = 0.10) 
 # 4. Study-Level Volume Extraction (Shared by Stage 1 Cache & Stage 3 Inference)
 # ---------------------------------------------------------------------------
 
-def pick_series_for_slot(study_routing_df: pd.DataFrame, plane: str, fluid_sensitive: int) -> pd.Series | None:
+
+def pick_series_for_slot(
+    study_routing_df: pd.DataFrame,
+    plane: str,
+    fluid_sensitive: int,
+    select_mode: str = "max_slices",
+) -> pd.Series | None:
     """Select the primary series for a canonical `(plane, fluid_sensitive)` slot.
 
-    If a study has multiple acquisitions for the same slot, pick the one with more slices.
+    select_mode:
+      - `"max_slices"` (legacy v2): picks acquisition with the most slices.
+      - `"diagnostic_2d"` (v3): prefers standard diagnostic 2D TSE slice counts (`16..56` slices)
+        and finest in-plane `PixelSpacing` over low-SNR 160-slice 3D isotropic scans.
     """
     match = study_routing_df[
         (study_routing_df["Anatomical_Plane"] == plane)
@@ -303,7 +320,22 @@ def pick_series_for_slot(study_routing_df: pd.DataFrame, plane: str, fluid_sensi
     ]
     if match.empty:
         return None
-    return match.sort_values("n_slices", ascending=False).iloc[0]
+    if len(match) == 1 or select_mode != "diagnostic_2d":
+        return match.sort_values("n_slices", ascending=False).iloc[0]
+
+    cand = match.copy()
+    in_2d_band = (cand["n_slices"] >= 16) & (cand["n_slices"] <= 56)
+    cand["_tier"] = np.where(in_2d_band, 0, 1)
+    sp_r = cand["pixel_spacing_row"] if "pixel_spacing_row" in cand.columns else np.nan
+    sp_c = cand["pixel_spacing_col"] if "pixel_spacing_col" in cand.columns else np.nan
+    cand["_spacing"] = (
+        pd.to_numeric(sp_r, errors="coerce") + pd.to_numeric(sp_c, errors="coerce")
+    ) * 0.5
+    cand["_spacing"] = cand["_spacing"].fillna(999.0)
+    cand["_dist32"] = (cand["n_slices"] - 32).abs()
+    return cand.sort_values(
+        ["_tier", "_spacing", "_dist32", "n_slices"], ascending=[True, True, True, False]
+    ).iloc[0]
 
 
 def extract_study_volume(
@@ -342,7 +374,9 @@ def extract_study_volume(
             continue
 
         spacing = None
-        if pd.notna(srow.get("pixel_spacing_row", np.nan)) and pd.notna(srow.get("pixel_spacing_col", np.nan)):
+        if pd.notna(srow.get("pixel_spacing_row", np.nan)) and pd.notna(
+            srow.get("pixel_spacing_col", np.nan)
+        ):
             spacing = (float(srow["pixel_spacing_row"]), float(srow["pixel_spacing_col"]))
 
         idxs = sample_trimmed_indices(len(dcm_files), k=k, trim_frac=cfg.TRIM_FRAC)
@@ -357,7 +391,12 @@ def extract_study_volume(
             volume[slot_i, ki] = img_u8
             if not ok:
                 corrupt_events.append(
-                    {"study": study_id, "series": srow["SeriesInstanceUID"], "slot": slot_i, "idx": slice_idx}
+                    {
+                        "study": study_id,
+                        "series": srow["SeriesInstanceUID"],
+                        "slot": slot_i,
+                        "idx": slice_idx,
+                    }
                 )
         slot_mask[slot_i] = 1.0
 
@@ -368,6 +407,7 @@ def extract_study_volume(
 # 5. Parallel, Resumable Per-Study .npz Cache Builder
 # ---------------------------------------------------------------------------
 
+
 def _savez_fast(path: Path, **arrays: np.ndarray) -> None:
     """Write a standard `.npz` archive with zlib level 1 (~3x faster than np.savez_compressed)."""
     with zipfile.ZipFile(path, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
@@ -377,7 +417,9 @@ def _savez_fast(path: Path, **arrays: np.ndarray) -> None:
             zf.writestr(f"{name}.npy", buf.getvalue())
 
 
-def _cache_one_study(args: tuple[str, list[dict[str, Any]], str, str, dict[str, Any]]) -> tuple[str, int, list[dict[str, Any]]]:
+def _cache_one_study(
+    args: tuple[str, list[dict[str, Any]], str, str, dict[str, Any]],
+) -> tuple[str, int, list[dict[str, Any]]]:
     """Worker process: extract and save `<study_id>.npz` (fast level-1 compressed uint8 + slot_mask)."""
     study_id, study_rows, series_dir_str, out_dir_str, cfg_kwargs = args
     out_path = Path(out_dir_str) / f"{study_id}.npz"
@@ -417,16 +459,25 @@ def build_volume_cache(
     out_dir.mkdir(parents=True, exist_ok=True)
     already_done = {p.stem for p in out_dir.glob("*.npz") if not p.name.endswith(".tmp.npz")}
     remaining = [sid for sid in study_ids if sid not in already_done]
-    print(f"Volume cache: {len(already_done)} already cached, {len(remaining)} remaining -> {out_dir}")
+    print(
+        f"Volume cache: {len(already_done)} already cached, {len(remaining)} remaining -> {out_dir}"
+    )
 
     if not remaining:
         total_mb = sum(p.stat().st_size for p in out_dir.glob("*.npz")) / 1e6
-        return {"cached_now": 0, "total_files": len(already_done), "total_size_mb": round(total_mb, 1), "corrupt": []}
+        return {
+            "cached_now": 0,
+            "total_files": len(already_done),
+            "total_size_mb": round(total_mb, 1),
+            "corrupt": [],
+        }
 
     # Group routing rows by study once (fast O(N) instead of O(N^2) filtering)
     grouped = {
         sid: grp.to_dict(orient="records")
-        for sid, grp in routing_df[routing_df["StudyInstanceUID"].isin(remaining)].groupby("StudyInstanceUID")
+        for sid, grp in routing_df[routing_df["StudyInstanceUID"].isin(remaining)].groupby(
+            "StudyInstanceUID"
+        )
     }
     cfg_kwargs = {
         "K_CACHE": cfg.K_CACHE,
@@ -436,8 +487,7 @@ def build_volume_cache(
         "TARGET_FOV_MM": cfg.TARGET_FOV_MM,
     }
     tasks = [
-        (sid, grouped.get(sid, []), str(series_dir), str(out_dir), cfg_kwargs)
-        for sid in remaining
+        (sid, grouped.get(sid, []), str(series_dir), str(out_dir), cfg_kwargs) for sid in remaining
     ]
 
     workers = max_workers or min(4, max(1, (os.cpu_count() or 2)))
@@ -455,10 +505,294 @@ def build_volume_cache(
     if corrupt_all:
         corrupt_log = out_dir / "corrupt_dicom_log.jsonl"
         with open(corrupt_log, "a", encoding="utf-8") as f:
-            for ev in corrupt_all:
-                f.write(json.dumps(ev) + "\n")
+            f.writelines(json.dumps(ev) + "\n" for ev in corrupt_all)
 
     total_files = len(list(out_dir.glob("*.npz")))
     total_mb = sum(p.stat().st_size for p in out_dir.glob("*.npz")) / 1e6
-    print(f"Done. Cached {written} new studies | Total: {total_files} files ({total_mb:.1f} MB) | Corrupt slices: {len(corrupt_all)}")
-    return {"cached_now": written, "total_files": total_files, "total_size_mb": round(total_mb, 1), "corrupt": corrupt_all}
+    print(
+        f"Done. Cached {written} new studies | Total: {total_files} files ({total_mb:.1f} MB) | Corrupt slices: {len(corrupt_all)}"
+    )
+    return {
+        "cached_now": written,
+        "total_files": total_files,
+        "total_size_mb": round(total_mb, 1),
+        "corrupt": corrupt_all,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 6. v3 Physics-Clean Volume Extraction & Unified Dual-Scale Cache Builder
+#    (3D Series-Level [p1, p99] + True Physical Adjacent +-1 2.5D Triplets)
+# ---------------------------------------------------------------------------
+
+
+def _read_raw_slice_f32(dcm_path: Path) -> np.ndarray:
+    """Decode one DICOM slice into rescaled `float32` without per-slice percentile clipping."""
+    ds = pydicom.dcmread(dcm_path)
+    arr = ds.pixel_array.astype(np.float32)
+    if arr.ndim == 3:
+        arr = arr[0] if arr.shape[0] < arr.shape[-1] else arr[..., 0]
+    slope = float(ds.get("RescaleSlope", 1.0))
+    intercept = float(ds.get("RescaleIntercept", 0.0))
+    return arr * slope + intercept
+
+
+def _safe_read_raw_slice_f32(
+    dcm_files: list[Path],
+    idx: int,
+    max_shift: int = 3,
+) -> tuple[np.ndarray | None, bool]:
+    """Read raw float32 slice `idx` with neighbor fallback (`+-max_shift`)."""
+    offsets = [0]
+    for d in range(1, max_shift + 1):
+        offsets.extend([d, -d])
+    for offset in offsets:
+        cand = idx + offset
+        if 0 <= cand < len(dcm_files):
+            try:
+                return _read_raw_slice_f32(dcm_files[cand]), True
+            except Exception:
+                continue
+    return None, False
+
+
+def extract_study_volume_v3(
+    study_id: str,
+    study_routing_df: pd.DataFrame,
+    series_dir: Path,
+    cfg: CFG,
+    k_slices: int | None = None,
+    fovs: tuple[float, ...] = (180.0, 110.0),
+) -> tuple[dict[float, np.ndarray], np.ndarray, list[dict[str, Any]]]:
+    """Extract physics-clean multi-FOV volumes in a SINGLE DICOM pass per study.
+
+    Upgrades over v2 `extract_study_volume`:
+      1. `SERIES_SELECT_MODE="diagnostic_2d"`: prefers high-SNR 2D TSE (16..56 slices) over 160-slice 3D scans.
+      2. `NORM_MODE="series"`: computes a single 3D `[p1, p99]` window across the series so relative
+         cross-slice MRI brightness is preserved (dark normal `_fs` slices stay dark!).
+      3. `PREPROC_25D_MODE="adjacent"`: packs true physical `[raw_idx - 1, raw_idx, raw_idx + 1]`
+         adjacent raw DICOM slices (~3 mm apart) into `(6, K, 3, H, W)` uint8.
+      4. Extracts all requested `fovs` (e.g. 180mm & 110mm) from the exact same decoded slices.
+    """
+    k = k_slices or cfg.K_CACHE
+    n_slots = len(cfg.CANONICAL_SLOTS)
+    adjacent = getattr(cfg, "PREPROC_25D_MODE", "adjacent") == "adjacent"
+    norm_mode = getattr(cfg, "NORM_MODE", "series")
+    select_mode = getattr(cfg, "SERIES_SELECT_MODE", "diagnostic_2d")
+
+    shape = (
+        (n_slots, k, 3, cfg.INPUT_SIZE, cfg.INPUT_SIZE)
+        if adjacent
+        else (n_slots, k, cfg.INPUT_SIZE, cfg.INPUT_SIZE)
+    )
+    volumes: dict[float, np.ndarray] = {float(fov): np.zeros(shape, dtype=np.uint8) for fov in fovs}
+    slot_mask = np.zeros(n_slots, dtype=np.float32)
+    corrupt_events: list[dict[str, Any]] = []
+
+    for slot_i, (plane, fs) in enumerate(cfg.CANONICAL_SLOTS):
+        srow = pick_series_for_slot(study_routing_df, plane, fs, select_mode=select_mode)
+        if srow is None:
+            continue
+
+        sp = series_dir / study_id / srow["SeriesInstanceUID"]
+        if "sorted_files_json" in srow and pd.notna(srow["sorted_files_json"]):
+            dcm_files = [sp / fn for fn in json.loads(srow["sorted_files_json"])]
+        else:
+            dcm_files = sort_dicom_files(sp)
+        if not dcm_files:
+            continue
+
+        spacing = None
+        if pd.notna(srow.get("pixel_spacing_row", np.nan)) and pd.notna(
+            srow.get("pixel_spacing_col", np.nan)
+        ):
+            spacing = (float(srow["pixel_spacing_row"]), float(srow["pixel_spacing_col"]))
+
+        n_raw = len(dcm_files)
+        center_idxs = sample_trimmed_indices(n_raw, k=k, trim_frac=cfg.TRIM_FRAC)
+
+        # Decode every needed raw DICOM index at most once
+        needed_raw: set[int] = set()
+        for ci in center_idxs:
+            if adjacent:
+                needed_raw.add(max(0, ci - 1))
+                needed_raw.add(ci)
+                needed_raw.add(min(n_raw - 1, ci + 1))
+            else:
+                needed_raw.add(ci)
+
+        raw_cache: dict[int, np.ndarray] = {}
+        for ri in sorted(needed_raw):
+            arr, ok = _safe_read_raw_slice_f32(dcm_files, ri)
+            if ok and arr is not None:
+                raw_cache[ri] = arr
+            else:
+                corrupt_events.append(
+                    {
+                        "study": study_id,
+                        "series": srow["SeriesInstanceUID"],
+                        "slot": slot_i,
+                        "idx": ri,
+                    }
+                )
+
+        if not raw_cache:
+            continue
+
+        # 3D Series-Level [p1, p99] standardization across all decoded slices of this series
+        if norm_mode == "series":
+            # Subsample 2x spatially when computing series percentiles for fast, exact 3D stats
+            sample_vals = np.concatenate([a[::2, ::2].ravel() for a in raw_cache.values()])
+            s_lo, s_hi = np.percentile(sample_vals, [1, 99])
+            denom = float(s_hi - s_lo) + 1e-6
+            norm_cache = {
+                ri: np.clip((a - float(s_lo)) / denom, 0.0, 1.0) for ri, a in raw_cache.items()
+            }
+        else:
+            norm_cache = {}
+            for ri, a in raw_cache.items():
+                lo, hi = np.percentile(a, [1, 99])
+                norm_cache[ri] = np.clip((a - float(lo)) / (float(hi - lo) + 1e-6), 0.0, 1.0)
+
+        # Resize once per (raw_idx, fov) and assemble into `(6, K, [3], H, W)` uint8
+        for fov in fovs:
+            fov_f = float(fov)
+            resized_cache = {
+                ri: np.clip(
+                    np.round(
+                        physical_aware_resize(
+                            a, spacing, target_fov_mm=fov_f, target_px=cfg.INPUT_SIZE
+                        )
+                        * 255.0
+                    ),
+                    0,
+                    255,
+                ).astype(np.uint8)
+                for ri, a in norm_cache.items()
+            }
+            zero_slice = np.zeros((cfg.INPUT_SIZE, cfg.INPUT_SIZE), dtype=np.uint8)
+            for ki, ci in enumerate(center_idxs):
+                if adjacent:
+                    p_idx = max(0, ci - 1)
+                    n_idx = min(n_raw - 1, ci + 1)
+                    volumes[fov_f][slot_i, ki, 0] = resized_cache.get(p_idx, zero_slice)
+                    volumes[fov_f][slot_i, ki, 1] = resized_cache.get(ci, zero_slice)
+                    volumes[fov_f][slot_i, ki, 2] = resized_cache.get(n_idx, zero_slice)
+                else:
+                    volumes[fov_f][slot_i, ki] = resized_cache.get(ci, zero_slice)
+
+        slot_mask[slot_i] = 1.0
+
+    return volumes, slot_mask, corrupt_events
+
+
+def _cache_one_study_v3(
+    args: tuple[str, list[dict[str, Any]], str, str, dict[str, Any]],
+) -> tuple[str, int, list[dict[str, Any]]]:
+    """Worker process: extract and save unified dual-scale v3 `<study_id>.npz`."""
+    study_id, study_rows, series_dir_str, out_dir_str, cfg_kwargs = args
+    out_path = Path(out_dir_str) / f"{study_id}.npz"
+    if out_path.exists():
+        return study_id, 0, []
+
+    cfg = CFG(**cfg_kwargs)
+    study_routing_df = pd.DataFrame(study_rows)
+    vols, slot_mask, corrupt = extract_study_volume_v3(
+        study_id=study_id,
+        study_routing_df=study_routing_df,
+        series_dir=Path(series_dir_str),
+        cfg=cfg,
+        k_slices=cfg.K_CACHE,
+        fovs=(180.0, 110.0),
+    )
+    tmp_path = out_path.with_suffix(".tmp.npz")
+    _savez_fast(
+        tmp_path,
+        volume_180=vols[180.0],
+        volume_110=vols[110.0],
+        slot_mask=slot_mask,
+    )
+    tmp_path.replace(out_path)
+    return study_id, int(out_path.stat().st_size), corrupt
+
+
+def build_volume_cache_v3(
+    study_ids: list[str],
+    routing_df: pd.DataFrame,
+    series_dir: Path,
+    out_dir: Path,
+    cfg: CFG,
+    max_workers: int | None = None,
+) -> dict[str, Any]:
+    """Build unified dual-scale v3 physics-clean `.npz` cache (180mm + 110mm in 1 file/study).
+
+    Each `<out_dir>/<StudyInstanceUID>.npz` contains:
+      - `volume_180`: uint8 `(6, K_CACHE, 3, INPUT_SIZE, INPUT_SIZE)` (adjacent 2.5D) or `(6, K_CACHE, H, W)`
+      - `volume_110`: uint8 `(6, K_CACHE, 3, INPUT_SIZE, INPUT_SIZE)` (adjacent 2.5D) or `(6, K_CACHE, H, W)`
+      - `slot_mask`:  float32 `(6,)`
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    already_done = {p.stem for p in out_dir.glob("*.npz") if not p.name.endswith(".tmp.npz")}
+    remaining = [sid for sid in study_ids if sid not in already_done]
+    print(
+        f"v3 Physics Cache: {len(already_done)} already cached, {len(remaining)} remaining -> {out_dir}"
+    )
+
+    if not remaining:
+        total_mb = sum(p.stat().st_size for p in out_dir.glob("*.npz")) / 1e6
+        return {
+            "cached_now": 0,
+            "total_files": len(already_done),
+            "total_size_mb": round(total_mb, 1),
+            "corrupt": [],
+        }
+
+    grouped = {
+        sid: grp.to_dict(orient="records")
+        for sid, grp in routing_df[routing_df["StudyInstanceUID"].isin(remaining)].groupby(
+            "StudyInstanceUID"
+        )
+    }
+    cfg_kwargs = {
+        "K_CACHE": cfg.K_CACHE,
+        "K_SLICES": cfg.K_SLICES,
+        "TRIM_FRAC": cfg.TRIM_FRAC,
+        "INPUT_SIZE": cfg.INPUT_SIZE,
+        "NORM_MODE": getattr(cfg, "NORM_MODE", "series"),
+        "PREPROC_25D_MODE": getattr(cfg, "PREPROC_25D_MODE", "adjacent"),
+        "SERIES_SELECT_MODE": getattr(cfg, "SERIES_SELECT_MODE", "diagnostic_2d"),
+    }
+    tasks = [
+        (sid, grouped.get(sid, []), str(series_dir), str(out_dir), cfg_kwargs) for sid in remaining
+    ]
+
+    workers = max_workers or min(4, max(1, (os.cpu_count() or 2)))
+    corrupt_all: list[dict[str, Any]] = []
+    written = 0
+
+    with ProcessPoolExecutor(max_workers=workers) as ex:
+        futures = [ex.submit(_cache_one_study_v3, t) for t in tasks]
+        for fut in tqdm(
+            as_completed(futures), total=len(futures), desc="Caching v3 physics volumes"
+        ):
+            _, nbytes, corrupt = fut.result()
+            if nbytes > 0:
+                written += 1
+            corrupt_all.extend(corrupt)
+
+    if corrupt_all:
+        corrupt_log = out_dir / "corrupt_dicom_log.jsonl"
+        with open(corrupt_log, "a", encoding="utf-8") as f:
+            f.writelines(json.dumps(ev) + "\n" for ev in corrupt_all)
+
+    total_files = len(list(out_dir.glob("*.npz")))
+    total_mb = sum(p.stat().st_size for p in out_dir.glob("*.npz")) / 1e6
+    print(
+        f"Done. Cached {written} new v3 studies | Total: {total_files} files ({total_mb:.1f} MB) | Corrupt: {len(corrupt_all)}"
+    )
+    return {
+        "cached_now": written,
+        "total_files": total_files,
+        "total_size_mb": round(total_mb, 1),
+        "corrupt": corrupt_all,
+    }

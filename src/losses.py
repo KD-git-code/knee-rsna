@@ -19,8 +19,8 @@ Includes:
 from __future__ import annotations
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
 from src.config import CFG
 
@@ -86,7 +86,7 @@ def asymmetric_focal_bce(
 
     neg_term = -(1.0 - targets_f) * log_1_minus_p
     if gamma_neg > 0.0:
-        neg_mod = (probs_neg ** gamma_neg).detach()
+        neg_mod = (probs_neg**gamma_neg).detach()
         neg_term = neg_term * neg_mod
 
     per_elem = pos_term + neg_term
@@ -244,6 +244,7 @@ class CompositeLoss(nn.Module):
         outputs: dict[str, torch.Tensor],
         batch: dict[str, torch.Tensor],
         text_proj: torch.Tensor | None = None,
+        shared_text_logits: torch.Tensor | None = None,
         tversky_scale: float = 1.0,
         contra_scale: float = 1.0,
     ) -> tuple[torch.Tensor, dict[str, float], torch.Tensor]:
@@ -264,7 +265,10 @@ class CompositeLoss(nn.Module):
             )
             if tversky_w > 0.0:
                 tversky = focal_tversky_loss(
-                    outputs["logits"], batch["targets"], batch["label_mask"], batch["label_weight"],
+                    outputs["logits"],
+                    batch["targets"],
+                    batch["label_mask"],
+                    batch["label_weight"],
                     class_weights=self.class_weights,
                     alpha=getattr(self.cfg, "TVERSKY_ALPHA", 0.45),
                     beta=getattr(self.cfg, "TVERSKY_BETA", 0.55),
@@ -286,7 +290,10 @@ class CompositeLoss(nn.Module):
             )
             if tversky_w > 0.0:
                 tversky = focal_tversky_loss(
-                    outputs["logits"], batch["targets"], batch["label_mask"], batch["label_weight"],
+                    outputs["logits"],
+                    batch["targets"],
+                    batch["label_mask"],
+                    batch["label_weight"],
                     class_weights=self.class_weights,
                     alpha=getattr(self.cfg, "TVERSKY_ALPHA", 0.45),
                     beta=getattr(self.cfg, "TVERSKY_BETA", 0.55),
@@ -314,11 +321,47 @@ class CompositeLoss(nn.Module):
 
         contra_val = 0.0
         eff_contra_w = float(self.cfg.CONTRASTIVE_WEIGHT) * float(contra_scale)
-        if self.contrastive is not None and eff_contra_w > 0.0 and text_proj is not None and "img_proj" in outputs:
+        if (
+            self.contrastive is not None
+            and eff_contra_w > 0.0
+            and text_proj is not None
+            and "img_proj" in outputs
+        ):
             valid = batch["has_text"]
             contra = self.contrastive(outputs["img_proj"], text_proj, valid)
             total = total + eff_contra_w * contra
             contra_val = float(contra.item())
+
+        # GreenRFM Principle U+T: shared unnormalized diagnostic classifier on img_proj & text_proj
+        greenrfm_img_val = 0.0
+        greenrfm_txt_val = 0.0
+        g_img_w = float(getattr(self.cfg, "GREENRFM_SHARED_WEIGHT", 0.20))
+        g_txt_w = float(getattr(self.cfg, "GREENRFM_TEXT_WEIGHT", 0.20))
+        if "shared_img_logits" in outputs and g_img_w > 0.0:
+            g_img_loss, _ = masked_weighted_bce(
+                outputs["shared_img_logits"],
+                batch["targets"],
+                batch["label_mask"],
+                batch["label_weight"],
+                pos_weight=self.pos_weight,
+                class_weights=self.class_weights,
+            )
+            total = total + g_img_w * g_img_loss
+            greenrfm_img_val = float(g_img_loss.item())
+
+        if shared_text_logits is not None and g_txt_w > 0.0 and "has_text" in batch:
+            txt_mask = batch["label_mask"] * batch["has_text"].float().unsqueeze(-1)
+            if txt_mask.sum() > 0:
+                g_txt_loss, _ = masked_weighted_bce(
+                    shared_text_logits,
+                    batch["targets"],
+                    txt_mask,
+                    batch["label_weight"],
+                    pos_weight=self.pos_weight,
+                    class_weights=self.class_weights,
+                )
+                total = total + g_txt_w * g_txt_loss
+                greenrfm_txt_val = float(g_txt_loss.item())
 
         parts = {
             "total": float(total.item()),
@@ -326,5 +369,7 @@ class CompositeLoss(nn.Module):
             "tversky": tversky_val,
             "aux": float(aux.item()),
             "contrastive": contra_val,
+            "greenrfm_img": greenrfm_img_val,
+            "greenrfm_text": greenrfm_txt_val,
         }
         return total, parts, per_label

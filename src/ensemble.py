@@ -56,7 +56,9 @@ def _binary_nll(logits: np.ndarray, targets: np.ndarray) -> float:
     return float(-np.mean(y * np.log(p) + (1.0 - y) * np.log(1.0 - p)))
 
 
-def compute_macro_auc(probs: np.ndarray, targets: np.ndarray, masks: np.ndarray) -> tuple[float, np.ndarray]:
+def compute_macro_auc(
+    probs: np.ndarray, targets: np.ndarray, masks: np.ndarray
+) -> tuple[float, np.ndarray]:
     """Compute macro AUC and per-label AUC array `(12,)` respecting `masks == 1.0`."""
     n_labels = probs.shape[1]
     per_lbl = np.full(n_labels, np.nan, dtype=np.float64)
@@ -135,7 +137,9 @@ def _transform_for_blend(
     if blend_mode == "rank":
         return [_rank_normalize(p) for p in calibrated_probs_list]
     if blend_mode == "hybrid":
-        return [0.5 * p.astype(np.float64) + 0.5 * _rank_normalize(p) for p in calibrated_probs_list]
+        return [
+            0.5 * p.astype(np.float64) + 0.5 * _rank_normalize(p) for p in calibrated_probs_list
+        ]
     raise ValueError(f"Unsupported blend_mode: {blend_mode}")
 
 
@@ -212,7 +216,9 @@ def fit_classwise_ensemble_weights(
         scores = np.array([objective(w) for w in cand_arr])
         best_w = cand_arr[int(np.argmin(scores))].copy()
 
-        res = minimize(objective, best_w, method="Nelder-Mead", options={"maxiter": 250, "xatol": 1e-3})
+        res = minimize(
+            objective, best_w, method="Nelder-Mead", options={"maxiter": 250, "xatol": 1e-3}
+        )
         w_opt = np.clip(res.x, 0.0, None)
         w_opt = uniform if w_opt.sum() <= 1e-12 else (w_opt / w_opt.sum())
         weights_mat[c] = w_opt
@@ -321,7 +327,13 @@ def nested_cv_benchmark(
 
         for mode in ("prob", "logit", "rank", "hybrid"):
             w_mat = fit_classwise_ensemble_weights(
-                tr_cal, tr_t, tr_m, blend_mode=mode, reg_strength=reg_strength, n_dirichlet=250, seed=seed + fold_idx
+                tr_cal,
+                tr_t,
+                tr_m,
+                blend_mode=mode,
+                reg_strength=reg_strength,
+                n_dirichlet=250,
+                seed=seed + fold_idx,
             )
             oof_preds[mode][va] = apply_ensemble_weights(va_cal, w_mat, blend_mode=mode)
 
@@ -387,10 +399,7 @@ def fit_ensemble_from_npz(
         selected_mode = blend_mode
 
     # 2. Fit final per-class temperatures & weights on full aligned weak_val
-    temps_list = [
-        fit_per_class_temperatures(p, weak_targets, weak_masks)
-        for p in weak_probs_raw
-    ]
+    temps_list = [fit_per_class_temperatures(p, weak_targets, weak_masks) for p in weak_probs_raw]
     weak_cal = [apply_temperature_scaling(p, t) for p, t in zip(weak_probs_raw, temps_list)]
     gold_cal = [apply_temperature_scaling(p, t) for p, t in zip(gold_probs_raw, temps_list)]
 
@@ -403,7 +412,11 @@ def fit_ensemble_from_npz(
         reg_strength=reg_strength,
         seed=seed,
     )
-    stacker = _fit_cross_label_stacker(weak_cal, weak_targets, weak_masks, C=stacker_c) if selected_mode == "stacker" else None
+    stacker = (
+        _fit_cross_label_stacker(weak_cal, weak_targets, weak_masks, C=stacker_c)
+        if selected_mode == "stacker"
+        else None
+    )
 
     if selected_mode == "stacker" and stacker is not None:
         opt_weak = _apply_cross_label_stacker(weak_cal, stacker)
@@ -414,7 +427,9 @@ def fit_ensemble_from_npz(
 
     naive_weak = np.mean(weak_probs_raw, axis=0)
     naive_gold = np.mean(gold_probs_raw, axis=0)
-    youden_thr = compute_diagnostic_youden_thresholds(opt_weak, weak_targets, weak_masks, label_cols)
+    youden_thr = compute_diagnostic_youden_thresholds(
+        opt_weak, weak_targets, weak_masks, label_cols
+    )
 
     print("=== Ensemble Calibration & 5-Fold Nested-CV Summary ===")
     for name, pw, pg in zip(model_names, weak_probs_raw, gold_probs_raw):
@@ -466,14 +481,18 @@ def apply_ensemble_config(
     blend_mode = ensemble_cfg.get("blend_mode", "prob")
 
     cal_list = [
-        apply_temperature_scaling(raw_probs_by_model[name], np.array(ensemble_cfg["temperatures"][name]))
+        apply_temperature_scaling(
+            raw_probs_by_model[name], np.array(ensemble_cfg["temperatures"][name])
+        )
         for name in model_names
     ]
 
     if blend_mode == "stacker" and "stacker" in ensemble_cfg:
         return np.clip(_apply_cross_label_stacker(cal_list, ensemble_cfg["stacker"]), 0.0, 1.0)
 
-    weights_mat = np.array([ensemble_cfg["class_weights"][lbl] for lbl in label_cols], dtype=np.float64)
+    weights_mat = np.array(
+        [ensemble_cfg["class_weights"][lbl] for lbl in label_cols], dtype=np.float64
+    )
     return np.clip(apply_ensemble_weights(cal_list, weights_mat, blend_mode=blend_mode), 0.0, 1.0)
 
 

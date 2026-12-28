@@ -50,7 +50,9 @@ def evaluate_loader(
     for batch in loader:
         images = batch["images"].to(device, non_blocking=True)
         slot_mask = batch["slot_mask"].to(device, non_blocking=True)
-        slice_pos = batch["slice_pos"].to(device, non_blocking=True) if "slice_pos" in batch else None
+        slice_pos = (
+            batch["slice_pos"].to(device, non_blocking=True) if "slice_pos" in batch else None
+        )
 
         with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
             outputs = model(images, slot_mask, slot_dropout_p=0.0, slice_pos=slice_pos)
@@ -85,7 +87,9 @@ def evaluate_loader(
 
         y_true = (targets[valid, i] >= 0.5).astype(int)
         y_score = probs[valid, i]
-        per_label_auc[lbl] = float(roc_auc_score(y_true, y_score)) if len(np.unique(y_true)) >= 2 else float("nan")
+        per_label_auc[lbl] = (
+            float(roc_auc_score(y_true, y_score)) if len(np.unique(y_true)) >= 2 else float("nan")
+        )
         per_label_brier[lbl] = float(brier_score_loss(y_true, y_score))
         per_label_conf[lbl] = float(np.mean(np.abs(y_score - 0.5) * 2.0))
 
@@ -160,7 +164,11 @@ def plot_label_slot_attention(
     fig, ax = plt.subplots(figsize=(fig_w, 6))
     sns.heatmap(df, annot=True, fmt=".2f", cmap="YlGnBu", vmin=0.0, vmax=1.0, ax=ax)
     ax.set_title("Per-Label Slot Importance / Gate Weight by MRI Slot (when slot present)")
-    ax.set_xlabel("Canonical Slot" if len(slot_names) == 6 else "Dual-Scale Slot (180mm Global | 110mm Joint ROI)")
+    ax.set_xlabel(
+        "Canonical Slot"
+        if len(slot_names) == 6
+        else "Dual-Scale Slot (180mm Global | 110mm Joint ROI)"
+    )
     ax.set_ylabel("RSNA Finding")
     plt.xticks(rotation=35, ha="right")
     plt.tight_layout()
@@ -186,7 +194,9 @@ def plot_correlation_comparison(
     axes[0].set_title(f"True Gold Corr (mean |r|={true_abs:.3f})")
     sns.heatmap(pred_corr, ax=axes[1], cmap="coolwarm", center=0, vmin=-0.5, vmax=0.5)
     axes[1].set_title(f"Predicted Corr (mean |r|={pred_abs:.3f})")
-    sns.heatmap(pred_corr - gold_true_corr, ax=axes[2], cmap="coolwarm", center=0, vmin=-0.5, vmax=0.5)
+    sns.heatmap(
+        pred_corr - gold_true_corr, ax=axes[2], cmap="coolwarm", center=0, vmin=-0.5, vmax=0.5
+    )
     axes[2].set_title("Difference (Pred - True)")
     plt.tight_layout()
     return fig, {"true_mean_abs_r": true_abs, "pred_mean_abs_r": pred_abs}

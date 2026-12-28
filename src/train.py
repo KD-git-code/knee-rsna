@@ -22,7 +22,7 @@ from typing import Any
 
 import numpy as np
 import torch
-import torch.nn as nn
+from torch import nn
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
@@ -31,10 +31,10 @@ from src.dataset import prepare_images_on_device
 from src.eval import evaluate_loader
 from src.losses import CompositeLoss
 
-
 # ---------------------------------------------------------------------------
 # 1. Lightweight Trainable-Only EMA
 # ---------------------------------------------------------------------------
+
 
 class ModelEMA:
     """Exponential Moving Average over trainable parameters AND floating-point buffers.
@@ -116,8 +116,11 @@ _EARLY_CNN_PREFIXES = (
     "backbone.stem.",
     "backbone.conv1.",
     "backbone.bn1.",
+    "backbone.patch_embed.",
     "backbone.stages.0.",
     "backbone.stages.1.",
+    "backbone.layers.0.",
+    "backbone.layers.1.",
     "backbone.layer1.",
     "backbone.layer2.",
 )
@@ -144,19 +147,53 @@ def build_optimizer(model: nn.Module, cfg: CFG) -> torch.optim.AdamW:
         if not p.requires_grad:
             continue
         if name.startswith("backbone."):
-            tier = "early_backbone" if (name.startswith(_EARLY_CNN_PREFIXES) and "lora" not in name) else "backbone"
+            tier = (
+                "early_backbone"
+                if (name.startswith(_EARLY_CNN_PREFIXES) and "lora" not in name)
+                else "backbone"
+            )
         else:
             tier = "head"
         use_decay = (p.ndim >= 2) and (not any(k in name.lower() for k in no_decay_keys))
         groups[(tier, use_decay)].append(p)
 
     param_groups = [
-        {"params": groups[("early_backbone", True)], "lr": early_lr, "weight_decay": cfg.WEIGHT_DECAY, "name": "early_backbone_decay"},
-        {"params": groups[("early_backbone", False)], "lr": early_lr, "weight_decay": 0.0, "name": "early_backbone_nodecay"},
-        {"params": groups[("backbone", True)], "lr": cfg.LORA_LR, "weight_decay": cfg.WEIGHT_DECAY, "name": "backbone_decay"},
-        {"params": groups[("backbone", False)], "lr": cfg.LORA_LR, "weight_decay": 0.0, "name": "backbone_nodecay"},
-        {"params": groups[("head", True)], "lr": cfg.HEAD_LR, "weight_decay": cfg.WEIGHT_DECAY, "name": "head_decay"},
-        {"params": groups[("head", False)], "lr": cfg.HEAD_LR, "weight_decay": 0.0, "name": "head_nodecay"},
+        {
+            "params": groups[("early_backbone", True)],
+            "lr": early_lr,
+            "weight_decay": cfg.WEIGHT_DECAY,
+            "name": "early_backbone_decay",
+        },
+        {
+            "params": groups[("early_backbone", False)],
+            "lr": early_lr,
+            "weight_decay": 0.0,
+            "name": "early_backbone_nodecay",
+        },
+        {
+            "params": groups[("backbone", True)],
+            "lr": cfg.LORA_LR,
+            "weight_decay": cfg.WEIGHT_DECAY,
+            "name": "backbone_decay",
+        },
+        {
+            "params": groups[("backbone", False)],
+            "lr": cfg.LORA_LR,
+            "weight_decay": 0.0,
+            "name": "backbone_nodecay",
+        },
+        {
+            "params": groups[("head", True)],
+            "lr": cfg.HEAD_LR,
+            "weight_decay": cfg.WEIGHT_DECAY,
+            "name": "head_decay",
+        },
+        {
+            "params": groups[("head", False)],
+            "lr": cfg.HEAD_LR,
+            "weight_decay": 0.0,
+            "name": "head_nodecay",
+        },
     ]
     param_groups = [g for g in param_groups if len(g["params"]) > 0]
     return torch.optim.AdamW(param_groups)
@@ -169,6 +206,7 @@ def build_warmup_cosine_scheduler(
     min_lr_ratio: float = 0.01,
 ) -> torch.optim.lr_scheduler.LambdaLR:
     """Linear warmup followed by cosine decay down to `min_lr_ratio`."""
+
     def lr_lambda(step: int) -> float:
         if step < warmup_steps:
             return float(step + 1) / float(max(1, warmup_steps))
@@ -183,6 +221,7 @@ def build_warmup_cosine_scheduler(
 # ---------------------------------------------------------------------------
 # 3. Full-State Checkpointing (Model + EMA + Optimizer + Scheduler + Scaler)
 # ---------------------------------------------------------------------------
+
 
 def save_checkpoint(
     path: Path,
@@ -239,9 +278,60 @@ def load_checkpoint(
     return ckpt
 
 
+def load_init_weights(
+    path: Path | str,
+    model: nn.Module,
+    device: torch.device | str,
+    prefer_ema: bool = True,
+) -> tuple[list[str], list[str]]:
+    """Weight-only transfer from a Stage-1 checkpoint (supports GreenRFM S2, K=6->12, Student).
+
+    Automatically:
+      - Applies EMA shadow weights & EMA BatchNorm buffers when `prefer_ema=True`.
+      - Linearly interpolates `slice_pos_embed` along K if `K_SLICES` changed (e.g. K=6 -> K=12).
+      - Loads with `strict=False` so new Stage-2 heads (`img_proj`, `text_proj`, `shared_cls_head`)
+        initialize cleanly while preserving all Stage-1 vision weights.
+    """
+    ckpt = torch.load(Path(path), map_location=device, weights_only=False)
+    sd = dict(ckpt["model_state_dict"])
+    ema_sd = ckpt.get("ema_state_dict")
+    if prefer_ema and isinstance(ema_sd, dict):
+        for k, v in ema_sd.get("shadow", {}).items():
+            if k in sd:
+                sd[k] = v.to(device=device, dtype=sd[k].dtype)
+        for k, v in ema_sd.get("buffers", {}).items():
+            if k in sd:
+                sd[k] = v.to(device=device, dtype=sd[k].dtype)
+
+    # Interpolate slice_pos_embed if K_SLICES changed (e.g. Progressive K=6 -> K=12 fine-tuning)
+    if "slice_pos_embed" in sd and hasattr(model, "slice_pos_embed"):
+        src_pe = sd["slice_pos_embed"]  # (1, 1, K_src, D)
+        dst_k = model.slice_pos_embed.shape[2]
+        if src_pe.shape[2] != dst_k and src_pe.shape[-1] == model.slice_pos_embed.shape[-1]:
+            pe_1d = src_pe[0, 0].transpose(0, 1).unsqueeze(0).float()  # (1, D, K_src)
+            pe_interp = torch.nn.functional.interpolate(
+                pe_1d, size=dst_k, mode="linear", align_corners=True
+            )
+            sd["slice_pos_embed"] = (
+                pe_interp.squeeze(0)
+                .transpose(0, 1)
+                .view(1, 1, dst_k, -1)
+                .to(dtype=model.slice_pos_embed.dtype, device=device)
+            )
+            print(f"[init_weights] Interpolated slice_pos_embed: K={src_pe.shape[2]} -> K={dst_k}")
+
+    incompatible = model.load_state_dict(sd, strict=False)
+    print(
+        f"[init_weights] Loaded Stage-1 weights from {Path(path).name} (prefer_ema={prefer_ema}) | "
+        f"missing={len(incompatible.missing_keys)}, unexpected={len(incompatible.unexpected_keys)}"
+    )
+    return list(incompatible.missing_keys), list(incompatible.unexpected_keys)
+
+
 # ---------------------------------------------------------------------------
 # 3b. Dedicated CUDA-Stream Prefetcher & 3D Study-Level MixUp
 # ---------------------------------------------------------------------------
+
 
 class CUDAPrefetcher:
     """Overlaps Batch N+1 H2D DMA + fp16 ImageNet normalization with Batch N GPU compute.
@@ -277,7 +367,9 @@ class CUDAPrefetcher:
         non_blocking = self.device.type == "cuda"
         images = batch["images"].to(self.device, non_blocking=non_blocking)
         slot_mask = batch["slot_mask"].to(self.device, non_blocking=non_blocking)
-        target_dtype = torch.float16 if (self.use_amp and self.device.type == "cuda") else torch.float32
+        target_dtype = (
+            torch.float16 if (self.use_amp and self.device.type == "cuda") else torch.float32
+        )
         images = prepare_images_on_device(
             images=images,
             slot_mask=slot_mask,
@@ -370,9 +462,7 @@ def _apply_study_mixup_gpu(
     images_mix = lam * images + (1.0 - lam) * images[perm]
     slot_mask_mix = torch.maximum(slot_mask, slot_mask[perm])
     slice_pos_mix = (
-        lam * slice_pos + (1.0 - lam) * slice_pos[perm]
-        if slice_pos is not None
-        else None
+        lam * slice_pos + (1.0 - lam) * slice_pos[perm] if slice_pos is not None else None
     )
 
     m1 = batch_gpu["label_mask"]
@@ -409,6 +499,7 @@ def _apply_study_mixup_gpu(
 # 4. Main Fold Trainer
 # ---------------------------------------------------------------------------
 
+
 def train_fold(
     model: nn.Module,
     train_loader: DataLoader,
@@ -433,7 +524,9 @@ def train_fold(
     n_gpus = torch.cuda.device_count() if use_cuda else 0
     if use_cuda and cfg.USE_DATA_PARALLEL and n_gpus > 1:
         exec_model: nn.Module = nn.DataParallel(raw_model)
-        print(f"[train_fold] Using nn.DataParallel across {n_gpus} GPUs (batch_size={cfg.BATCH_SIZE})")
+        print(
+            f"[train_fold] Using nn.DataParallel across {n_gpus} GPUs (batch_size={cfg.BATCH_SIZE})"
+        )
     else:
         exec_model = raw_model
 
@@ -447,9 +540,12 @@ def train_fold(
     else:
         eff_pos_weight = pos_weight.to(device)
 
-    # Prior-initialize classifier head_bias from effective training prevalence (if fresh run)
-    if resume_path is None and hasattr(raw_model, "init_head_bias_from_prevalence"):
-        # Recover prevalence p from pos_weight = (1 - p) / p => p = 1 / (1 + pos_weight)
+    # Optional Stage-1 -> Stage-2 weight-only transfer (GreenRFM S2, K=6->12, or Student)
+    init_weights_path = getattr(cfg, "INIT_WEIGHTS_PATH", None)
+    if resume_path is None and init_weights_path is not None and Path(init_weights_path).exists():
+        load_init_weights(init_weights_path, raw_model, device=device, prefer_ema=True)
+    elif resume_path is None and hasattr(raw_model, "init_head_bias_from_prevalence"):
+        # Prior-initialize classifier head_bias from effective training prevalence (fresh run)
         est_prev = 1.0 / (1.0 + pos_weight.float().clamp(min=0.1))
         raw_model.init_head_bias_from_prevalence(est_prev)
 
@@ -479,7 +575,9 @@ def train_fold(
     best_gold_auc = -1.0
 
     if resume_path is not None and Path(resume_path).exists():
-        ckpt = load_checkpoint(Path(resume_path), raw_model, device, ema, optimizer, scheduler, scaler)
+        ckpt = load_checkpoint(
+            Path(resume_path), raw_model, device, ema, optimizer, scheduler, scaler
+        )
         start_epoch = int(ckpt["epoch"]) + 1
         global_step = int(ckpt["global_step"])
         best_weak_auc = float(ckpt.get("best_weak_auc", -1.0))
@@ -489,17 +587,25 @@ def train_fold(
     wb_run = None
     if use_wandb:
         import wandb
+
         wb_run = wandb.init(
             project=cfg.WANDB_PROJECT,
             name=run_name or f"v2-{cfg.BACKBONE_NAME.split('_')[1]}-k{cfg.K_SLICES}-fold{fold}",
             group=run_group or f"v2-k{cfg.K_SLICES}",
-            config={**cfg.to_dict(), "fold": fold, "n_gpus": n_gpus, "effective_batch_size": cfg.BATCH_SIZE * cfg.GRAD_ACCUM_STEPS},
+            config={
+                **cfg.to_dict(),
+                "fold": fold,
+                "n_gpus": n_gpus,
+                "effective_batch_size": cfg.BATCH_SIZE * cfg.GRAD_ACCUM_STEPS,
+            },
             reinit=True,
         )
 
     history: list[dict[str, Any]] = []
     # Snapshot which backbone params are intended to be trainable (for Epoch-1 head warmup freeze/unfreeze)
-    backbone_trainable_params = [p for n, p in raw_model.named_parameters() if n.startswith("backbone.") and p.requires_grad]
+    backbone_trainable_params = [
+        p for n, p in raw_model.named_parameters() if n.startswith("backbone.") and p.requires_grad
+    ]
     freeze_backbone_epochs = int(getattr(cfg, "FREEZE_BACKBONE_EPOCHS", 0))
     tversky_warmup = int(getattr(cfg, "TVERSKY_WARMUP_EPOCHS", 3))
     tversky_ramp = max(1, int(getattr(cfg, "TVERSKY_RAMP_EPOCHS", 3)))
@@ -512,9 +618,13 @@ def train_fold(
             for p in backbone_trainable_params:
                 p.requires_grad = should_train_backbone
             if epoch == 0:
-                print(f"[warmup] Epoch 1/{freeze_backbone_epochs}: backbone frozen while new head settles")
+                print(
+                    f"[warmup] Epoch 1/{freeze_backbone_epochs}: backbone frozen while new head settles"
+                )
             elif epoch == freeze_backbone_epochs:
-                print(f"[warmup] Epoch {epoch + 1}: unfreezing full backbone ({sum(p.numel() for p in backbone_trainable_params):,} params)")
+                print(
+                    f"[warmup] Epoch {epoch + 1}: unfreezing full backbone ({sum(p.numel() for p in backbone_trainable_params):,} params)"
+                )
 
         # Generous loss warmup curriculum:
         # - Focal Tversky: 0.0 for epochs 0..tversky_warmup-1, then linear ramp 0->1 over tversky_ramp epochs
@@ -524,7 +634,9 @@ def train_fold(
         else:
             tversky_scale = min(1.0, float(epoch - tversky_warmup + 1) / float(tversky_ramp))
         contra_scale = 0.0 if epoch < contra_warmup else 1.0
-        print(f"[curriculum] Epoch {epoch + 1}: tversky_scale={tversky_scale:.2f} | contra_scale={contra_scale:.2f}")
+        print(
+            f"[curriculum] Epoch {epoch + 1}: tversky_scale={tversky_scale:.2f} | contra_scale={contra_scale:.2f}"
+        )
 
         trainable_params = [p for p in raw_model.parameters() if p.requires_grad]
         exec_model.train()
@@ -545,7 +657,11 @@ def train_fold(
         mixup_prob = float(getattr(cfg, "MIXUP_PROB", 0.0))
         prefetcher = CUDAPrefetcher(train_loader, device=device, cfg=cfg, use_amp=use_cuda)
 
-        pbar = tqdm(prefetcher, total=len(train_loader), desc=f"Fold {fold} | Epoch {epoch + 1}/{cfg.EPOCHS}")
+        pbar = tqdm(
+            prefetcher,
+            total=len(train_loader),
+            desc=f"Fold {fold} | Epoch {epoch + 1}/{cfg.EPOCHS}",
+        )
         for batch_idx, (batch_gpu, data_dt) in enumerate(pbar):
             data_time_total += data_dt
             t_gpu_start = time.perf_counter()
@@ -560,21 +676,35 @@ def train_fold(
             eff_contra_scale = 0.0 if did_mixup else contra_scale
 
             with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_cuda):
-                outputs = exec_model(images, slot_mask, slot_dropout_p=cfg.SLOT_DROPOUT_P, slice_pos=slice_pos)
-                text_proj = (
-                    raw_model.text_proj(batch_gpu["text_embed"])
-                    if (cfg.USE_CONTRASTIVE and eff_contra_scale > 0.0 and raw_model.text_proj is not None and "text_embed" in batch_gpu)
-                    else None
+                outputs = exec_model(
+                    images, slot_mask, slot_dropout_p=cfg.SLOT_DROPOUT_P, slice_pos=slice_pos
                 )
+                if (
+                    cfg.USE_CONTRASTIVE
+                    and eff_contra_scale > 0.0
+                    and raw_model.text_proj is not None
+                    and "text_embed" in batch_gpu
+                ):
+                    text_proj, shared_text_logits = raw_model.encode_text_greenrfm(
+                        batch_gpu["text_embed"]
+                    )
+                else:
+                    text_proj, shared_text_logits = None, None
                 loss, parts, per_label = criterion(
-                    outputs, batch_gpu, text_proj=text_proj,
-                    tversky_scale=tversky_scale, contra_scale=eff_contra_scale,
+                    outputs,
+                    batch_gpu,
+                    text_proj=text_proj,
+                    shared_text_logits=shared_text_logits,
+                    tversky_scale=tversky_scale,
+                    contra_scale=eff_contra_scale,
                 )
                 scaled_loss = loss / cfg.GRAD_ACCUM_STEPS
 
             scaler.scale(scaled_loss).backward()
 
-            is_step_boundary = ((batch_idx + 1) % cfg.GRAD_ACCUM_STEPS == 0) or ((batch_idx + 1) == len(train_loader))
+            is_step_boundary = ((batch_idx + 1) % cfg.GRAD_ACCUM_STEPS == 0) or (
+                (batch_idx + 1) == len(train_loader)
+            )
             if is_step_boundary:
                 scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(trainable_params, cfg.GRAD_CLIP_NORM)
@@ -590,8 +720,17 @@ def train_fold(
 
                 if cfg.CKPT_EVERY_STEPS > 0 and global_step % cfg.CKPT_EVERY_STEPS == 0:
                     save_checkpoint(
-                        last_ckpt_path, raw_model, ema, optimizer, scheduler, scaler,
-                        epoch, global_step, best_weak_auc, best_gold_auc, cfg,
+                        last_ckpt_path,
+                        raw_model,
+                        ema,
+                        optimizer,
+                        scheduler,
+                        scaler,
+                        epoch,
+                        global_step,
+                        best_weak_auc,
+                        best_gold_auc,
+                        cfg,
                     )
 
             gpu_time_total += time.perf_counter() - t_gpu_start
@@ -602,10 +741,18 @@ def train_fold(
             epoch_per_label.append(per_label.cpu().numpy())
 
             if is_step_boundary and wb_run is not None:
-                lr_by_name = {g.get("name", f"g{i}"): g["lr"] for i, g in enumerate(optimizer.param_groups)}
-                lr_early = lr_by_name.get("early_backbone_decay", lr_by_name.get("early_backbone_nodecay", 0.0))
-                lr_bb = lr_by_name.get("backbone_decay", lr_by_name.get("backbone_nodecay", lr_early))
-                lr_hd = lr_by_name.get("head_decay", lr_by_name.get("head_nodecay", optimizer.param_groups[-1]["lr"]))
+                lr_by_name = {
+                    g.get("name", f"g{i}"): g["lr"] for i, g in enumerate(optimizer.param_groups)
+                }
+                lr_early = lr_by_name.get(
+                    "early_backbone_decay", lr_by_name.get("early_backbone_nodecay", 0.0)
+                )
+                lr_bb = lr_by_name.get(
+                    "backbone_decay", lr_by_name.get("backbone_nodecay", lr_early)
+                )
+                lr_hd = lr_by_name.get(
+                    "head_decay", lr_by_name.get("head_nodecay", optimizer.param_groups[-1]["lr"])
+                )
                 wb_run.log(
                     {
                         "train/step_loss": parts["total"],
@@ -667,15 +814,33 @@ def train_fold(
 
         # Save full resumable last checkpoint every epoch
         save_checkpoint(
-            last_ckpt_path, raw_model, ema, optimizer, scheduler, scaler,
-            epoch, global_step, best_weak_auc, best_gold_auc, cfg,
+            last_ckpt_path,
+            raw_model,
+            ema,
+            optimizer,
+            scheduler,
+            scaler,
+            epoch,
+            global_step,
+            best_weak_auc,
+            best_gold_auc,
+            cfg,
         )
 
         if weak_res["macro_auc"] > best_weak_auc:
             best_weak_auc = weak_res["macro_auc"]
             save_checkpoint(
-                best_weak_path, raw_model, ema, optimizer, scheduler, scaler,
-                epoch, global_step, best_weak_auc, best_gold_auc, cfg,
+                best_weak_path,
+                raw_model,
+                ema,
+                optimizer,
+                scheduler,
+                scaler,
+                epoch,
+                global_step,
+                best_weak_auc,
+                best_gold_auc,
+                cfg,
             )
             # Save OOF/val predictions for fast post-hoc class-wise ensemble weight & calibration tuning
             np.savez_compressed(
@@ -689,21 +854,39 @@ def train_fold(
                 gold_masks=gold_res["masks"],
                 gold_sids=np.array(gold_res["study_ids"]),
             )
-            print(f"  -> new best weak_val AUC ({best_weak_auc:.4f}) saved to {best_weak_path.name}")
+            print(
+                f"  -> new best weak_val AUC ({best_weak_auc:.4f}) saved to {best_weak_path.name}"
+            )
 
         if gold_res["macro_auc"] > best_gold_auc:
             best_gold_auc = gold_res["macro_auc"]
             save_checkpoint(
-                best_gold_path, raw_model, ema, optimizer, scheduler, scaler,
-                epoch, global_step, best_weak_auc, best_gold_auc, cfg,
+                best_gold_path,
+                raw_model,
+                ema,
+                optimizer,
+                scheduler,
+                scaler,
+                epoch,
+                global_step,
+                best_weak_auc,
+                best_gold_auc,
+                cfg,
             )
-            print(f"  -> new best gold_val AUC ({best_gold_auc:.4f}) saved to {best_gold_path.name}")
+            print(
+                f"  -> new best gold_val AUC ({best_gold_auc:.4f}) saved to {best_gold_path.name}"
+            )
 
     # Upload best checkpoints + OOF val predictions as a W&B Artifact segregated by model type & fold
     if wb_run is not None:
         import wandb
+
         model_tag = cfg.BACKBONE_NAME.split(".")[0].replace("/", "_")
-        scale_tag = "dual" if getattr(cfg, "USE_DUAL_SCALE", False) else f"fov{int(round(cfg.TARGET_FOV_MM))}"
+        scale_tag = (
+            "dual"
+            if getattr(cfg, "USE_DUAL_SCALE", False)
+            else f"fov{int(round(cfg.TARGET_FOV_MM))}"
+        )
         art_name = f"rsna-{model_tag}-{scale_tag}-fold{fold}-ckpts"
         art = wandb.Artifact(
             name=art_name,

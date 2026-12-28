@@ -24,13 +24,13 @@ import torch
 
 from src.config import CFG
 
-
 PLACEHOLDER_REGEX = re.compile(r"test report|dummy|placeholder|lorem ipsum", re.IGNORECASE)
 
 
 # ---------------------------------------------------------------------------
 # 1. Load, Clean, and Smoke-Test Weak Labels (weak_labels_raw.jsonl)
 # ---------------------------------------------------------------------------
+
 
 def load_and_clean_weak_labels(
     jsonl_path: Path,
@@ -84,7 +84,11 @@ def load_and_clean_weak_labels(
                 row[lbl] = {"status": status, "confidence": conf}
             records.append(row)
 
-    df = pd.DataFrame(records).drop_duplicates(subset=["StudyInstanceUID"], keep="last").reset_index(drop=True)
+    df = (
+        pd.DataFrame(records)
+        .drop_duplicates(subset=["StudyInstanceUID"], keep="last")
+        .reset_index(drop=True)
+    )
     stats = {
         "total_lines": n_total_lines,
         "valid_studies": len(df),
@@ -105,6 +109,7 @@ def find_placeholder_studies(train_df: pd.DataFrame) -> set[str]:
 # ---------------------------------------------------------------------------
 # 2. Unified Label Table (Gold Overrides Weak; Uncertain -> Masked Out)
 # ---------------------------------------------------------------------------
+
 
 def build_unified_label_table(
     train_df: pd.DataFrame,
@@ -168,6 +173,7 @@ def build_unified_label_table(
 # 3. Reproducible Splits: 5-Fold Gold CV + Held-Out Stratified Weak-Val
 # ---------------------------------------------------------------------------
 
+
 def build_splits(
     unified_labels_df: pd.DataFrame,
     cfg: CFG,
@@ -193,28 +199,62 @@ def build_splits(
     gold_df = df[df["is_gold"]].reset_index(drop=True)
     mskf = MultilabelStratifiedKFold(n_splits=cfg.N_GOLD_FOLDS, shuffle=True, random_state=cfg.SEED)
     gold_folds = np.full(len(gold_df), -1, dtype=int)
-    for fold_idx, (_, val_idx) in enumerate(mskf.split(gold_df["StudyInstanceUID"].values, gold_df[target_cols].values)):
+    for fold_idx, (_, val_idx) in enumerate(
+        mskf.split(gold_df["StudyInstanceUID"].values, gold_df[target_cols].values)
+    ):
         gold_folds[val_idx] = fold_idx
     gold_fold_map = dict(zip(gold_df["StudyInstanceUID"].tolist(), gold_folds.tolist()))
 
     # Held-out stratified weak validation set (low-variance relative signal for ablations)
     weak_df = df[(~df["is_gold"]) & (~df["is_placeholder"])].reset_index(drop=True)
     n_splits_weak = max(2, int(round(len(weak_df) / cfg.WEAK_VAL_SIZE)))
-    mskf_weak = MultilabelStratifiedKFold(n_splits=n_splits_weak, shuffle=True, random_state=cfg.SEED)
-    _, weak_val_idx = next(mskf_weak.split(weak_df["StudyInstanceUID"].values, weak_df[target_cols].values))
+    mskf_weak = MultilabelStratifiedKFold(
+        n_splits=n_splits_weak, shuffle=True, random_state=cfg.SEED
+    )
+    _, weak_val_idx = next(
+        mskf_weak.split(weak_df["StudyInstanceUID"].values, weak_df[target_cols].values)
+    )
     weak_val_ids = set(weak_df.iloc[weak_val_idx]["StudyInstanceUID"].tolist())
 
     split_rows = []
     for row in df.itertuples(index=False):
         sid = row.StudyInstanceUID
         if row.is_gold:
-            split_rows.append({"StudyInstanceUID": sid, "is_gold": True, "gold_fold": gold_fold_map[sid], "weak_split": "gold"})
+            split_rows.append(
+                {
+                    "StudyInstanceUID": sid,
+                    "is_gold": True,
+                    "gold_fold": gold_fold_map[sid],
+                    "weak_split": "gold",
+                }
+            )
         elif row.is_placeholder:
-            split_rows.append({"StudyInstanceUID": sid, "is_gold": False, "gold_fold": -1, "weak_split": "excluded"})
+            split_rows.append(
+                {
+                    "StudyInstanceUID": sid,
+                    "is_gold": False,
+                    "gold_fold": -1,
+                    "weak_split": "excluded",
+                }
+            )
         elif sid in weak_val_ids:
-            split_rows.append({"StudyInstanceUID": sid, "is_gold": False, "gold_fold": -1, "weak_split": "weak_val"})
+            split_rows.append(
+                {
+                    "StudyInstanceUID": sid,
+                    "is_gold": False,
+                    "gold_fold": -1,
+                    "weak_split": "weak_val",
+                }
+            )
         else:
-            split_rows.append({"StudyInstanceUID": sid, "is_gold": False, "gold_fold": -1, "weak_split": "weak_train"})
+            split_rows.append(
+                {
+                    "StudyInstanceUID": sid,
+                    "is_gold": False,
+                    "gold_fold": -1,
+                    "weak_split": "weak_train",
+                }
+            )
 
     splits_df = pd.DataFrame(split_rows)
     if cache_path is not None:
@@ -235,17 +275,24 @@ def get_fold_study_ids(
     For final full-data submission training, you can set `include_weak_val_in_train=True`.
     """
     gold_val_ids = splits_df.loc[splits_df["gold_fold"] == fold, "StudyInstanceUID"].tolist()
-    gold_train_ids = splits_df.loc[(splits_df["is_gold"]) & (splits_df["gold_fold"] != fold), "StudyInstanceUID"].tolist()
+    gold_train_ids = splits_df.loc[
+        (splits_df["is_gold"]) & (splits_df["gold_fold"] != fold), "StudyInstanceUID"
+    ].tolist()
     weak_val_ids = splits_df.loc[splits_df["weak_split"] == "weak_val", "StudyInstanceUID"].tolist()
-    weak_train_ids = splits_df.loc[splits_df["weak_split"] == "weak_train", "StudyInstanceUID"].tolist()
+    weak_train_ids = splits_df.loc[
+        splits_df["weak_split"] == "weak_train", "StudyInstanceUID"
+    ].tolist()
 
-    train_ids = gold_train_ids + weak_train_ids + (weak_val_ids if include_weak_val_in_train else [])
+    train_ids = (
+        gold_train_ids + weak_train_ids + (weak_val_ids if include_weak_val_in_train else [])
+    )
     return train_ids, gold_val_ids, weak_val_ids
 
 
 # ---------------------------------------------------------------------------
 # 4. Calibrated pos_weight (Matches Actual Supervised Training Distribution)
 # ---------------------------------------------------------------------------
+
 
 def compute_calibrated_pos_weights(
     unified_labels_df: pd.DataFrame,

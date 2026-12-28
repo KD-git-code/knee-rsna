@@ -30,7 +30,6 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
 from sklearn.model_selection import StratifiedKFold
 
-
 _WS_RE = re.compile(r"\s+")
 _DATE_RE = re.compile(r"\[DATE\]", re.IGNORECASE)
 
@@ -92,7 +91,9 @@ def compute_bge_m3_embeddings(
     )
     tmp_path.replace(out_path)
     size_mb = out_path.stat().st_size / 1e6
-    print(f"[text_embeds] Saved {len(study_ids)} embeddings (dim={dim}) to {out_path} ({size_mb:.2f} MB)")
+    print(
+        f"[text_embeds] Saved {len(study_ids)} embeddings (dim={dim}) to {out_path} ({size_mb:.2f} MB)"
+    )
 
     return {sid: v.float() for sid, v in emb_dict_fp16.items()}
 
@@ -136,8 +137,10 @@ def run_embedding_sanity_checks(
     norms = np.linalg.norm(mat, axis=1)
     n_nan = int((~np.isfinite(mat)).sum())
     n_zero = int((norms < 1e-6).sum())
-    print(f"[1/4 Integrity] N={len(sids)}, dim={mat.shape[1]}, NaNs={n_nan}, zeros={n_zero}, "
-          f"norm min/mean/max={norms.min():.4f}/{norms.mean():.4f}/{norms.max():.4f}")
+    print(
+        f"[1/4 Integrity] N={len(sids)}, dim={mat.shape[1]}, NaNs={n_nan}, zeros={n_zero}, "
+        f"norm min/mean/max={norms.min():.4f}/{norms.mean():.4f}/{norms.max():.4f}"
+    )
 
     # Normalize safely for cosine checks
     unit = mat / np.clip(norms[:, None], 1e-8, None)
@@ -147,23 +150,36 @@ def run_embedding_sanity_checks(
     idx_b = rng.randint(0, len(sids), size=2000)
     valid_pairs = idx_a != idx_b
     rand_cos = (unit[idx_a[valid_pairs]] * unit[idx_b[valid_pairs]]).sum(axis=1)
-    print(f"[2/4 Anisotropy] Random-pair cosine: mean={rand_cos.mean():.4f}, std={rand_cos.std():.4f}, "
-          f"p95={np.percentile(rand_cos, 95):.4f}")
+    print(
+        f"[2/4 Anisotropy] Random-pair cosine: mean={rand_cos.mean():.4f}, std={rand_cos.std():.4f}, "
+        f"p95={np.percentile(rand_cos, 95):.4f}"
+    )
     if rand_cos.mean() > 0.90:
-        print("  WARNING: Very high mean cosine (>0.90) — embeddings may be dominated by boilerplate!")
+        print(
+            "  WARNING: Very high mean cosine (>0.90) — embeddings may be dominated by boilerplate!"
+        )
 
     # 3. Script alignment check (Latin vs Greek vs Cyrillic)
-    scripts = np.array([_detect_script(clean_report_text(t)) for t in train_df.set_index("StudyInstanceUID").loc[sids, "Report"]])
+    scripts = np.array(
+        [
+            _detect_script(clean_report_text(t))
+            for t in train_df.set_index("StudyInstanceUID").loc[sids, "Report"]
+        ]
+    )
     same_script = scripts[idx_a[valid_pairs]] == scripts[idx_b[valid_pairs]]
     same_cos = float(rand_cos[same_script].mean()) if same_script.any() else float("nan")
     diff_cos = float(rand_cos[~same_script].mean()) if (~same_script).any() else float("nan")
-    print(f"[3/4 Cross-Script] Same-script cos={same_cos:.4f} vs Cross-script cos={diff_cos:.4f} "
-          f"(gap={same_cos - diff_cos:+.4f}; smaller gap = stronger language invariance)")
+    print(
+        f"[3/4 Cross-Script] Same-script cos={same_cos:.4f} vs Cross-script cos={diff_cos:.4f} "
+        f"(gap={same_cos - diff_cos:+.4f}; smaller gap = stronger language invariance)"
+    )
 
     # 4. Gold pathology linear probe (5-fold StratifiedKFold LogisticRegression on 58 gold studies)
     gold_mask = train_df[label_cols].notna().all(axis=1)
     gold_df = train_df.loc[gold_mask].reset_index(drop=True)
-    X_gold = np.stack([embeddings[sid].float().numpy() for sid in gold_df["StudyInstanceUID"]], axis=0)
+    X_gold = np.stack(
+        [embeddings[sid].float().numpy() for sid in gold_df["StudyInstanceUID"]], axis=0
+    )
 
     probe_aucs: dict[str, float] = {}
     for lbl in label_cols:

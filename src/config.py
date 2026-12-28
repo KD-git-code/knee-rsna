@@ -6,10 +6,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-
-KAGGLE_COMPETITION_ROOT = Path(
-    "/kaggle/input/competitions/rsna-knee-abnormality-detection"
-)
+KAGGLE_COMPETITION_ROOT = Path("/kaggle/input/competitions/rsna-knee-abnormality-detection")
 KAGGLE_WORKING_ROOT = Path("/kaggle/working")
 LOCAL_PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -37,18 +34,11 @@ def _default_label_cols() -> list[str]:
 
 
 def _default_canonical_slots() -> list[tuple[str, int]]:
-    return [
-        (plane, fs)
-        for plane in ("Sagittal", "Coronal", "Axial")
-        for fs in (0, 1)
-    ]
+    return [(plane, fs) for plane in ("Sagittal", "Coronal", "Axial") for fs in (0, 1)]
 
 
 def _default_slot_names() -> list[str]:
-    return [
-        f"{plane}_{'fs' if fs else 'std'}"
-        for plane, fs in _default_canonical_slots()
-    ]
+    return [f"{plane}_{'fs' if fs else 'std'}" for plane, fs in _default_canonical_slots()]
 
 
 def _default_class_head_dropout() -> dict[str, float]:
@@ -100,16 +90,12 @@ class CFG:
     IS_KAGGLE: bool = field(default_factory=_detect_is_kaggle)
     ROOT: Path = field(
         default_factory=lambda: (
-            KAGGLE_COMPETITION_ROOT
-            if _detect_is_kaggle()
-            else LOCAL_PROJECT_ROOT / "data"
+            KAGGLE_COMPETITION_ROOT if _detect_is_kaggle() else LOCAL_PROJECT_ROOT / "data"
         )
     )
     WORKING_DIR: Path = field(
         default_factory=lambda: (
-            KAGGLE_WORKING_ROOT
-            if _detect_is_kaggle()
-            else LOCAL_PROJECT_ROOT / "working"
+            KAGGLE_WORKING_ROOT if _detect_is_kaggle() else LOCAL_PROJECT_ROOT / "working"
         )
     )
 
@@ -124,14 +110,19 @@ class CFG:
     CACHE_DIR: Path | None = None
     PRECOMPUTED_CACHE_DIR: Path | None = None
     ROI110_CACHE_DIR: Path | None = None
+    V3_CACHE_DIR: Path | None = None
+    INIT_WEIGHTS_PATH: Path | None = (
+        None  # optional Stage-1 ckpt for weight-only transfer (GreenRFM S2 / K=12 / Student)
+    )
+    DISTILL_LABELS_PATH: Path | None = (
+        None  # optional Round-2 soft-label parquet from Teacher ensemble
+    )
     WEAK_LABELS_JSONL: Path | None = None
     TEXT_EMBED_PATH: Path | None = None
 
     # Target labels & canonical MRI series slots
     LABEL_COLS: list[str] = field(default_factory=_default_label_cols)
-    CANONICAL_SLOTS: list[tuple[str, int]] = field(
-        default_factory=_default_canonical_slots
-    )
+    CANONICAL_SLOTS: list[tuple[str, int]] = field(default_factory=_default_canonical_slots)
     SLOT_NAMES: list[str] = field(default_factory=_default_slot_names)
 
     # Preprocessing defaults
@@ -140,7 +131,18 @@ class CFG:
     TRIM_FRAC: float = 0.10
     INPUT_SIZE: int = 224
     TARGET_FOV_MM: float = 180.0
-    INPUT_CHANNEL_MODE: str = "gray3"  # "gray3" (pixel-aligned [c,c,c] for CNNs) | "triplet" (legacy [prev,c,next])
+    INPUT_CHANNEL_MODE: str = (
+        "gray3"  # "gray3" (pixel-aligned [c,c,c] for CNNs) | "triplet" (legacy [prev,c,next])
+    )
+    NORM_MODE: str = (
+        "slice"  # "slice" (legacy v2) | "series" (v3 3D series-level [p1, p99] standardization)
+    )
+    PREPROC_25D_MODE: str = (
+        "single"  # "single" (legacy 1-ch u8) | "adjacent" (v3 physical [raw-1, raw, raw+1] 3-ch u8)
+    )
+    SERIES_SELECT_MODE: str = (
+        "max_slices"  # "max_slices" (legacy) | "diagnostic_2d" (v3 prefers 18-50 slice 2D TSE)
+    )
     IMAGENET_MEAN: tuple[float, float, float] = (0.485, 0.456, 0.406)
     IMAGENET_STD: tuple[float, float, float] = (0.229, 0.224, 0.225)
 
@@ -153,13 +155,21 @@ class CFG:
     WEAK_VAL_SIZE: int = 400
     BACKBONE_NAME: str = "vit_small_patch16_dinov3.lvd1689m"  # 1-line swap: vit_base_patch16_dinov3.lvd1689m / convnext_small for ensembling
     BACKBONE_MODE: str = "auto"  # "auto" uses LoRA for ViT and stage fine-tuning for CNNs
-    CNN_UNFREEZE_STAGES: int = -1  # -1 = full CNN fine-tuning (guarded by drop_path, Epoch-1 freeze, grad_ckpt)
+    CNN_UNFREEZE_STAGES: int = (
+        -1
+    )  # -1 = full CNN fine-tuning (guarded by drop_path, Epoch-1 freeze, grad_ckpt)
     DROP_PATH_RATE: float = 0.0
-    FREEZE_BACKBONE_EPOCHS: int = 0  # v4 uses smooth Step-0 Layer-Wise LR Decay (no sudden Epoch-2 unfreeze shock)
-    EARLY_BACKBONE_LR_MULT: float = 0.25  # early CNN stages (stem/layer1-2/stages0-1) run at 0.25x LORA_LR
+    FREEZE_BACKBONE_EPOCHS: int = (
+        0  # v4 uses smooth Step-0 Layer-Wise LR Decay (no sudden Epoch-2 unfreeze shock)
+    )
+    EARLY_BACKBONE_LR_MULT: float = (
+        0.25  # early CNN stages (stem/layer1-2/stages0-1) run at 0.25x LORA_LR
+    )
     POOL_MODE: str = "slot_concat"  # "slot_concat" (v4 Max+Gated-Attn per slot -> non-competing concat head) | "cross_attn" (legacy)
     SLOT_DIM: int = 128  # per-slot pooled vector dim before concatenation
-    POS_WEIGHT_MODE: str = "none"  # "none" (clean calibrated BCE + prior head_bias, no 8x spikes) | "sqrt" | "full"
+    POS_WEIGHT_MODE: str = (
+        "none"  # "none" (clean calibrated BCE + prior head_bias, no 8x spikes) | "sqrt" | "full"
+    )
     LORA_R: int = 16
     LORA_ALPHA: int = 32
     LORA_DROPOUT: float = 0.1
@@ -170,7 +180,9 @@ class CFG:
     BATCH_SIZE: int = 4  # micro-batch per step on 1xT4 (clean VRAM with grad checkpointing off)
     GRAD_ACCUM_STEPS: int = 2  # effective batch = 8
     GRAD_CHECKPOINTING: bool = False  # False for ViT-S (~30% faster); set True for ViT-B
-    USE_DATA_PARALLEL: bool = False  # DataParallel hits cuDNN/autocast thread bugs with ViT+GRU; use DDP for multi-GPU
+    USE_DATA_PARALLEL: bool = (
+        False  # DataParallel hits cuDNN/autocast thread bugs with ViT+GRU; use DDP for multi-GPU
+    )
     WARMUP_FRAC: float = 0.10
     GRAD_CLIP_NORM: float = 1.0
     USE_EMA: bool = True
@@ -179,19 +191,19 @@ class CFG:
     USE_DUAL_SCALE: bool = False
     SCALE_DROPOUT_P: float = 0.10
     AUX_WEIGHT: float = 0.15
-    PROJ_DIM: int | None = 256  # bottleneck projection before Cross-Attention (keeps head <1M across ViT/ConvNeXt/ResNet50d)
+    PROJ_DIM: int | None = (
+        256  # bottleneck projection before Cross-Attention (keeps head <1M across ViT/ConvNeXt/ResNet50d)
+    )
     USE_BIGRU: bool = False  # disabled in v3 to avoid slice smearing
     NUM_ATTN_HEADS: int = 8
-    USE_MULTI_ROI: bool = False  # default False for ViT (keeps DINOv3 CLS token); enabled explicitly for CNNs
+    USE_MULTI_ROI: bool = (
+        False  # default False for ViT (keeps DINOv3 CLS token); enabled explicitly for CNNs
+    )
     USE_QUERY_SELF_ATTN: bool = False  # disabled permanently due to rank-1 query collapse
     HEAD_DROPOUT: float = 0.2
     # Initial EDA-derived priors to be refined after post-training error analysis.
-    CLASS_HEAD_DROPOUT: dict[str, float] = field(
-        default_factory=_default_class_head_dropout
-    )
-    CLASS_LOSS_WEIGHTS: dict[str, float] = field(
-        default_factory=_default_class_loss_weights
-    )
+    CLASS_HEAD_DROPOUT: dict[str, float] = field(default_factory=_default_class_head_dropout)
+    CLASS_LOSS_WEIGHTS: dict[str, float] = field(default_factory=_default_class_loss_weights)
     BIGRU_DROPOUT: float = 0.1
 
     # Loss configuration: proven calibrated BCE + Aux + optional Contrastive
@@ -204,10 +216,12 @@ class CFG:
     TVERSKY_BETA: float = 0.55
     TVERSKY_GAMMA: float = 0.75
     TVERSKY_WARMUP_EPOCHS: int = 3  # pure BCE for Epochs 1-3 while head & CNN settle
-    TVERSKY_RAMP_EPOCHS: int = 3    # linear ramp 0 -> 1 over Epochs 4-6
+    TVERSKY_RAMP_EPOCHS: int = 3  # linear ramp 0 -> 1 over Epochs 4-6
     NUM_WORKERS: int = 4
     VAL_NUM_WORKERS: int = 2  # non-persistent workers for weak_val (gold_val uses 0)
-    RETURN_UINT8_IMAGES: bool = True  # transfer 1-ch uint8 over IPC/PCIe (12x smaller) and normalize in fp16 on GPU
+    RETURN_UINT8_IMAGES: bool = (
+        True  # transfer 1-ch uint8 over IPC/PCIe (12x smaller) and normalize in fp16 on GPU
+    )
     USE_CUDA_PREFETCHER: bool = True  # dedicated CUDA stream for async H2D DMA + compute overlap
     PREFETCH_FACTOR: int = 2
     PIN_MEMORY: bool = True
@@ -223,7 +237,9 @@ class CFG:
     AUG_SCALE_RANGE: tuple[float, float] = (0.9, 1.1)
     AUG_JITTER_P: float = 0.5
     AUG_BRIGHTNESS_CONTRAST: float = 0.10
-    USE_STRATIFIED_SLICE_SAMPLING: bool = True  # sample 1 random slice per bin when K_SLICES < K_CACHE
+    USE_STRATIFIED_SLICE_SAMPLING: bool = (
+        True  # sample 1 random slice per bin when K_SLICES < K_CACHE
+    )
     GOLD_OVERSAMPLE_FACTOR: int = 6  # oversample the 46 gold anchor studies in train_loader
     MIXUP_ALPHA: float = 0.2  # 3D study-level MixUp Beta(alpha, alpha) on GPU (0.0 disables)
     MIXUP_PROB: float = 0.5  # probability of applying MixUp per micro-batch
@@ -235,6 +251,11 @@ class CFG:
     CONTRASTIVE_QUEUE_SIZE: int = 128
     CONTRASTIVE_WARMUP_EPOCHS: int = 1  # 0 during Epoch 1 head warmup, full from Epoch 2+
     TEXT_EMBED_DIM: int = 1024  # e.g. BGE-M3 / Qwen3-Embedding when toggled on
+    USE_GREENRFM_SHARED_HEAD: bool = (
+        False  # GreenRFM Principle U+T: shared unnormalized 12-label head on img_proj & text_proj
+    )
+    GREENRFM_SHARED_WEIGHT: float = 0.20  # auxiliary BCE weight on shared_cls_head(img_proj)
+    GREENRFM_TEXT_WEIGHT: float = 0.20  # auxiliary BCE weight on shared_cls_head(text_proj)
 
     def __post_init__(self) -> None:
         self.ROOT = Path(self.ROOT)
@@ -255,19 +276,15 @@ class CFG:
         if self.TEST_SERIES_DIR is None:
             self.TEST_SERIES_DIR = self.ROOT / "test_series"
         if self.CACHE_DIR is None:
-            self.CACHE_DIR = (
-                self.WORKING_DIR / "cache"
-                if self.IS_KAGGLE
-                else Path("D:/rsna_cache")
-            )
+            self.CACHE_DIR = self.WORKING_DIR / "cache" if self.IS_KAGGLE else Path("D:/rsna_cache")
         if self.PRECOMPUTED_CACHE_DIR is None:
-            kaggle_precomputed_cache = Path("/kaggle/input/datasets/krishnealdutta/rsna-knee-cache-v2")
+            kaggle_precomputed_cache = Path(
+                "/kaggle/input/datasets/krishnealdutta/rsna-knee-cache-v2"
+            )
             if self.IS_KAGGLE and kaggle_precomputed_cache.exists():
                 nested_cache = kaggle_precomputed_cache / "cache"
                 self.PRECOMPUTED_CACHE_DIR = (
-                    nested_cache
-                    if nested_cache.is_dir()
-                    else kaggle_precomputed_cache
+                    nested_cache if nested_cache.is_dir() else kaggle_precomputed_cache
                 )
             else:
                 self.PRECOMPUTED_CACHE_DIR = self.CACHE_DIR
@@ -302,21 +319,52 @@ class CFG:
                 self.ROI110_CACHE_DIR = Path("D:/rsna_cache_roi110")
         else:
             self.ROI110_CACHE_DIR = Path(self.ROI110_CACHE_DIR)
+        if self.V3_CACHE_DIR is None:
+            if self.IS_KAGGLE:
+                v3_candidates = [
+                    Path("/kaggle/input/rsna-knee-cache-v3"),
+                    Path("/kaggle/input/datasets/krishnealdutta/rsna-knee-cache-v3"),
+                ]
+                resolved_v3: Path | None = None
+                for cand in v3_candidates:
+                    if cand.exists():
+                        if (cand / "cache_v3" / "volumes").is_dir():
+                            resolved_v3 = cand / "cache_v3"
+                        elif (cand / "cache" / "volumes").is_dir():
+                            resolved_v3 = cand / "cache"
+                        elif (cand / "volumes").is_dir():
+                            resolved_v3 = cand
+                        elif (cand / "cache_v3").is_dir():
+                            resolved_v3 = cand / "cache_v3"
+                        elif (cand / "cache").is_dir():
+                            resolved_v3 = cand / "cache"
+                        else:
+                            resolved_v3 = cand
+                        break
+                self.V3_CACHE_DIR = (
+                    resolved_v3 if resolved_v3 is not None else self.WORKING_DIR / "cache_v3"
+                )
+            else:
+                self.V3_CACHE_DIR = Path("D:/rsna_cache_v3")
+        else:
+            self.V3_CACHE_DIR = Path(self.V3_CACHE_DIR)
+        if self.INIT_WEIGHTS_PATH is not None:
+            self.INIT_WEIGHTS_PATH = Path(self.INIT_WEIGHTS_PATH)
+        if self.DISTILL_LABELS_PATH is not None:
+            self.DISTILL_LABELS_PATH = Path(self.DISTILL_LABELS_PATH)
         if self.WEAK_LABELS_JSONL is None:
-            kaggle_weak_labels = Path(
-                "/kaggle/input/rsna-knee-code/data/weak_labels_raw.jsonl"
-            )
+            kaggle_weak_labels = Path("/kaggle/input/rsna-knee-code/data/weak_labels_raw.jsonl")
             if self.IS_KAGGLE and kaggle_weak_labels.exists():
                 self.WEAK_LABELS_JSONL = kaggle_weak_labels
             else:
-                self.WEAK_LABELS_JSONL = (
-                    LOCAL_PROJECT_ROOT / "data" / "weak_labels_raw.jsonl"
-                )
+                self.WEAK_LABELS_JSONL = LOCAL_PROJECT_ROOT / "data" / "weak_labels_raw.jsonl"
         if self.TEXT_EMBED_PATH is None:
             if self.IS_KAGGLE:
                 text_embed_candidates = [
                     Path("/kaggle/input/rsna-knee-text-embeds/report_embeddings_bge_m3.pt"),
-                    Path("/kaggle/input/datasets/krishnealdutta/rsna-knee-text-embeds/report_embeddings_bge_m3.pt"),
+                    Path(
+                        "/kaggle/input/datasets/krishnealdutta/rsna-knee-text-embeds/report_embeddings_bge_m3.pt"
+                    ),
                     self.WORKING_DIR / "report_embeddings_bge_m3.pt",
                 ]
                 self.TEXT_EMBED_PATH = next(
@@ -336,7 +384,4 @@ class CFG:
     def to_dict(self) -> dict[str, Any]:
         """Serialize configuration to a plain dict for W&B logging."""
         raw = asdict(self)
-        return {
-            key: str(val) if isinstance(val, Path) else val
-            for key, val in raw.items()
-        }
+        return {key: str(val) if isinstance(val, Path) else val for key, val in raw.items()}

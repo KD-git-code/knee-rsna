@@ -1,0 +1,14 @@
+[project]
+name = "RSNA"
+models_dir = "models"
+
+[kaggle.dataset]
+id = "krishnealdutta/rsna-knee-code"
+title = "RSNA Knee Code"
+license = "CC0-1.0"
+include = ["src", "notebooks", "data/weak_labels_raw.jsonl"]
+exclude = ["__pycache__", "*.pyc", "*.pyo", ".ipynb_checkpoints", ".git", ".venv", "*.pt", "*.ckpt"]
+
+[checks]
+lint_cmd = "ruff check src"
+smoke_cmd = ""
