@@ -413,7 +413,13 @@ class CachedKneeMRIDataset(Dataset):
         return_u8 = bool(getattr(self.cfg, "RETURN_UINT8_IMAGES", True)) or (vol_u8.ndim == 5)
 
         if roi_u8 is not None and roi_mask is not None:
-            roi_u8 = roi_u8[:, idxs]
+            k_roi = roi_u8.shape[1]
+            if k_roi == k_cache:
+                roi_idxs = idxs
+            else:
+                # Align physical depth z in [0, 1] when 180mm & 110mm caches have different K_CACHE (e.g. 8 vs 6)
+                roi_idxs = [int(round(i * (k_roi - 1) / max(1, k_cache - 1))) for i in idxs]
+            roi_u8 = roi_u8[:, roi_idxs]
             if self.is_train:
                 vol_u8, roi_u8, slice_pos = _apply_study_augmentations(
                     vol_u8,
