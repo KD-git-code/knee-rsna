@@ -111,6 +111,7 @@ class CFG:
     PRECOMPUTED_CACHE_DIR: Path | None = None
     ROI110_CACHE_DIR: Path | None = None
     V3_CACHE_DIR: Path | None = None
+    V3_ROI110_CACHE_DIR: Path | None = None
     INIT_WEIGHTS_PATH: Path | None = (
         None  # optional Stage-1 ckpt for weight-only transfer (GreenRFM S2 / K=12 / Student)
     )
@@ -348,6 +349,37 @@ class CFG:
                 self.V3_CACHE_DIR = Path("D:/rsna_cache_v3")
         else:
             self.V3_CACHE_DIR = Path(self.V3_CACHE_DIR)
+        if self.V3_ROI110_CACHE_DIR is None:
+            if self.IS_KAGGLE:
+                v3_roi_candidates = [
+                    Path("/kaggle/input/rsna-knee-cache-v3-roi110"),
+                    Path("/kaggle/input/datasets/krishnealdutta/rsna-knee-cache-v3-roi110"),
+                ]
+                resolved_v3_roi: Path | None = None
+                for cand in v3_roi_candidates:
+                    if cand.exists():
+                        if (cand / "cache_v3_110" / "volumes").is_dir():
+                            resolved_v3_roi = cand / "cache_v3_110"
+                        elif (cand / "cache_v3" / "volumes").is_dir():
+                            resolved_v3_roi = cand / "cache_v3"
+                        elif (cand / "volumes").is_dir():
+                            resolved_v3_roi = cand
+                        elif (cand / "cache_v3_110").is_dir():
+                            resolved_v3_roi = cand / "cache_v3_110"
+                        elif (cand / "cache_v3").is_dir():
+                            resolved_v3_roi = cand / "cache_v3"
+                        else:
+                            resolved_v3_roi = cand
+                        break
+                self.V3_ROI110_CACHE_DIR = (
+                    resolved_v3_roi
+                    if resolved_v3_roi is not None
+                    else self.WORKING_DIR / "cache_v3_110"
+                )
+            else:
+                self.V3_ROI110_CACHE_DIR = Path("D:/rsna_cache_v3_roi110")
+        else:
+            self.V3_ROI110_CACHE_DIR = Path(self.V3_ROI110_CACHE_DIR)
         if self.INIT_WEIGHTS_PATH is not None:
             self.INIT_WEIGHTS_PATH = Path(self.INIT_WEIGHTS_PATH)
         if self.DISTILL_LABELS_PATH is not None:

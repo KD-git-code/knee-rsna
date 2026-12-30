@@ -408,9 +408,11 @@ def extract_study_volume(
 # ---------------------------------------------------------------------------
 
 
-def _savez_fast(path: Path, **arrays: np.ndarray) -> None:
-    """Write a standard `.npz` archive with zlib level 1 (~3x faster than np.savez_compressed)."""
-    with zipfile.ZipFile(path, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+def _savez_fast(path: Path, compresslevel: int = 1, **arrays: np.ndarray) -> None:
+    """Write a standard `.npz` archive with configurable zlib compression level."""
+    with zipfile.ZipFile(
+        path, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=compresslevel
+    ) as zf:
         for name, arr in arrays.items():
             buf = io.BytesIO()
             np.save(buf, arr, allow_pickle=False)
@@ -687,10 +689,10 @@ def extract_study_volume_v3(
 
 
 def _cache_one_study_v3(
-    args: tuple[str, list[dict[str, Any]], str, str, dict[str, Any]],
+    args: tuple[str, list[dict[str, Any]], str, str, dict[str, Any], tuple[float, ...], int],
 ) -> tuple[str, int, list[dict[str, Any]]]:
-    """Worker process: extract and save unified dual-scale v3 `<study_id>.npz`."""
-    study_id, study_rows, series_dir_str, out_dir_str, cfg_kwargs = args
+    """Worker process: extract and save v3 physics-clean `<study_id>.npz` (single-FOV or dual-FOV)."""
+    study_id, study_rows, series_dir_str, out_dir_str, cfg_kwargs, fovs, compresslevel = args
     out_path = Path(out_dir_str) / f"{study_id}.npz"
     if out_path.exists():
         return study_id, 0, []
@@ -703,15 +705,24 @@ def _cache_one_study_v3(
         series_dir=Path(series_dir_str),
         cfg=cfg,
         k_slices=cfg.K_CACHE,
-        fovs=(180.0, 110.0),
+        fovs=fovs,
     )
     tmp_path = out_path.with_suffix(".tmp.npz")
-    _savez_fast(
-        tmp_path,
-        volume_180=vols[180.0],
-        volume_110=vols[110.0],
-        slot_mask=slot_mask,
-    )
+    if len(fovs) == 1:
+        _savez_fast(
+            tmp_path,
+            compresslevel=compresslevel,
+            volume=vols[float(fovs[0])],
+            slot_mask=slot_mask,
+        )
+    else:
+        _savez_fast(
+            tmp_path,
+            compresslevel=compresslevel,
+            volume_180=vols[float(fovs[0])],
+            volume_110=vols[float(fovs[1])],
+            slot_mask=slot_mask,
+        )
     tmp_path.replace(out_path)
     return study_id, int(out_path.stat().st_size), corrupt
 
@@ -722,20 +733,23 @@ def build_volume_cache_v3(
     series_dir: Path,
     out_dir: Path,
     cfg: CFG,
+    fovs: tuple[float, ...] | None = None,
+    compresslevel: int = 6,
     max_workers: int | None = None,
 ) -> dict[str, Any]:
-    """Build unified dual-scale v3 physics-clean `.npz` cache (180mm + 110mm in 1 file/study).
+    """Build v3 physics-clean `.npz` cache (3D series [p1, p99] + physical adjacent +-1 2.5D).
 
-    Each `<out_dir>/<StudyInstanceUID>.npz` contains:
-      - `volume_180`: uint8 `(6, K_CACHE, 3, INPUT_SIZE, INPUT_SIZE)` (adjacent 2.5D) or `(6, K_CACHE, H, W)`
-      - `volume_110`: uint8 `(6, K_CACHE, 3, INPUT_SIZE, INPUT_SIZE)` (adjacent 2.5D) or `(6, K_CACHE, H, W)`
-      - `slot_mask`:  float32 `(6,)`
+    Pass `fovs=(180.0,)` or `fovs=(110.0,)` (recommended for Kaggle's 19.5 GB working disk limit
+    at `K_CACHE=8`, ~12-13 GB per scale) to save `volume` + `slot_mask`, or `fovs=(180.0, 110.0)`
+    to save a unified dual-scale `.npz` (`volume_180` + `volume_110` + `slot_mask`).
     """
+    target_fovs = tuple(float(f) for f in (fovs if fovs is not None else (cfg.TARGET_FOV_MM,)))
     out_dir.mkdir(parents=True, exist_ok=True)
     already_done = {p.stem for p in out_dir.glob("*.npz") if not p.name.endswith(".tmp.npz")}
     remaining = [sid for sid in study_ids if sid not in already_done]
     print(
-        f"v3 Physics Cache: {len(already_done)} already cached, {len(remaining)} remaining -> {out_dir}"
+        f"v3 Physics Cache (fovs={target_fovs}, K={cfg.K_CACHE}, zlib={compresslevel}): "
+        f"{len(already_done)} already cached, {len(remaining)} remaining -> {out_dir}"
     )
 
     if not remaining:
@@ -758,12 +772,22 @@ def build_volume_cache_v3(
         "K_SLICES": cfg.K_SLICES,
         "TRIM_FRAC": cfg.TRIM_FRAC,
         "INPUT_SIZE": cfg.INPUT_SIZE,
+        "TARGET_FOV_MM": target_fovs[0],
         "NORM_MODE": getattr(cfg, "NORM_MODE", "series"),
         "PREPROC_25D_MODE": getattr(cfg, "PREPROC_25D_MODE", "adjacent"),
         "SERIES_SELECT_MODE": getattr(cfg, "SERIES_SELECT_MODE", "diagnostic_2d"),
     }
     tasks = [
-        (sid, grouped.get(sid, []), str(series_dir), str(out_dir), cfg_kwargs) for sid in remaining
+        (
+            sid,
+            grouped.get(sid, []),
+            str(series_dir),
+            str(out_dir),
+            cfg_kwargs,
+            target_fovs,
+            int(compresslevel),
+        )
+        for sid in remaining
     ]
 
     workers = max_workers or min(4, max(1, (os.cpu_count() or 2)))
