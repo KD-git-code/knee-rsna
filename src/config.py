@@ -329,12 +329,16 @@ class CFG:
                 resolved_v3: Path | None = None
                 for cand in v3_candidates:
                     if cand.exists():
-                        if (cand / "cache_v3" / "volumes").is_dir():
+                        if (cand / "cache_v3_180" / "volumes").is_dir():
+                            resolved_v3 = cand / "cache_v3_180"
+                        elif (cand / "cache_v3" / "volumes").is_dir():
                             resolved_v3 = cand / "cache_v3"
                         elif (cand / "cache" / "volumes").is_dir():
                             resolved_v3 = cand / "cache"
                         elif (cand / "volumes").is_dir():
                             resolved_v3 = cand
+                        elif (cand / "cache_v3_180").is_dir():
+                            resolved_v3 = cand / "cache_v3_180"
                         elif (cand / "cache_v3").is_dir():
                             resolved_v3 = cand / "cache_v3"
                         elif (cand / "cache").is_dir():
