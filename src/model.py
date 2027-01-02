@@ -628,11 +628,12 @@ class KneeMRIModelV2(nn.Module):
         return eff
 
     def _prepare_input_images(self, images: torch.Tensor, slot_mask: torch.Tensor) -> torch.Tensor:
-        """Auto-convert 5D `(B, S, K, H, W)` uint8/float -> ImageNet-normalized 6D `(B, S, K, 3, H, W)` on GPU.
+        """Auto-convert 5D/6D `uint8` -> ImageNet-normalized 6D `(B, S, K, 3, H, W)` on GPU.
 
-        When `images` is already 6D (e.g. from `CUDAPrefetcher` or legacy float32 loader), returns as-is.
+        When `images` is already 6D floating-point (e.g. from `CUDAPrefetcher` or legacy float32 loader),
+        returns as-is.
         """
-        if images.ndim == 6:
+        if images.ndim == 6 and images.dtype != torch.uint8:
             return images
 
         from src.dataset import prepare_images_on_device
